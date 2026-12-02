@@ -92,6 +92,8 @@ func (p *PreviewPane) enterScrollMode(instance *session.Instance) error {
 		return nil
 	}
 	p.viewport.GotoBottom()
+	// The wheel notch that entered scroll mode also scrolls: one line up.
+	p.viewport.LineUp(1)
 	p.isScrolling = true
 	p.scrollInstance = instance
 	return nil
@@ -153,7 +155,7 @@ func (p *PreviewPane) UpdateContent(instance *session.Instance) error {
 	return nil
 }
 
-var ansiSeq = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+var ansiSeq = regexp.MustCompile(`\x1b\[[0-9:;<=>?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
 
 // renderLive fits a tmux pane capture into width x height cells. It keeps the bottom
 // rows, where the prompt and the newest output are, cuts lines that are wider than the
@@ -228,7 +230,13 @@ func (p *PreviewPane) String() string {
 	// In scroll mode the viewport shows the frozen history, with a fixed line under it
 	// that says so.
 	if p.isScrolling {
-		indicator := scrollIndicatorStyle.Width(p.width).MaxWidth(p.width).Render(scrollIndicatorText)
+		// Cut the text to the width first: Width() wraps, and a second row would push
+		// the pane one row taller than it is.
+		text := scrollIndicatorText
+		if len(text) > p.width {
+			text = text[:p.width]
+		}
+		indicator := scrollIndicatorStyle.Width(p.width).Render(text)
 		return lipgloss.JoinVertical(lipgloss.Left, p.viewport.View(), indicator)
 	}
 

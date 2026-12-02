@@ -85,13 +85,15 @@ func TestScrollUpThenDownToBottomExitsScrollMode(t *testing.T) {
 
 	require.NoError(t, p.ScrollUp(inst))
 	require.True(t, p.IsScrolling())
+	require.False(t, p.viewport.AtBottom(), "the first notch already moves the view")
 	require.NoError(t, p.ScrollUp(inst))
 	require.NoError(t, p.ScrollUp(inst))
 	require.True(t, p.IsScrolling())
 	require.Contains(t, p.String(), "SCROLL MODE", "the pane says it is frozen")
 
-	// The first ScrollUp only enters scroll mode, at the bottom; the next two moved the
-	// view two lines up, so two lines down reach the bottom again.
+	// Three notches up (the first entered scroll mode and moved one line): three down.
+	require.NoError(t, p.ScrollDown(inst))
+	require.True(t, p.IsScrolling())
 	require.NoError(t, p.ScrollDown(inst))
 	require.True(t, p.IsScrolling())
 	require.NoError(t, p.ScrollDown(inst))
@@ -164,6 +166,27 @@ func TestExitPreviewScrollWorksFromAnyTab(t *testing.T) {
 }
 
 func rows(s string) []string { return strings.Split(s, "\n") }
+
+// The scroll indicator is one row at any width: wrapped to two rows it made the pane
+// taller than its box.
+func TestScrollModeIsExactlyPaneHeightAtAnyWidth(t *testing.T) {
+	inst := previewInstance(t, "live\n", numbered(100))
+	for _, w := range []int{10, 40, 60, 73, 76, 80, 120} {
+		p := NewPreviewPane()
+		p.SetSize(w, 20)
+		require.NoError(t, p.UpdateContent(inst))
+		require.NoError(t, p.ScrollUp(inst))
+		require.True(t, p.IsScrolling())
+		require.Len(t, rows(p.String()), 20, "width %d", w)
+	}
+}
+
+func TestRenderLiveStripsColonParameterEscapes(t *testing.T) {
+	// A blank row in colon-separated truecolor SGR is still blank.
+	blank := "\x1b[38:2::100:100:100m   \x1b[0m"
+	got := rows(renderLive("a\nprompt>\n"+blank+"\n", 80, 2))
+	require.Equal(t, []string{"a", "prompt>"}, got)
+}
 
 func TestRenderLiveKeepsTheBottomRows(t *testing.T) {
 	out := renderLive(numbered(50), 80, 10)
