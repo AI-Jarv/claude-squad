@@ -92,10 +92,11 @@ func (s *Storage) External(held []*Instance) (External, error) {
 	var ext External
 	heldBy := make(map[string]*Instance, len(held))
 	for _, inst := range held {
-		if inst.Started() {
+		if inst.Title != "" {
 			heldBy[inst.Title] = inst
 		}
 	}
+	skipped := false
 	storedTitles := make(map[string]bool, len(stored))
 	for _, row := range stored {
 		storedTitles[row.Title] = true
@@ -104,7 +105,13 @@ func (s *Storage) External(held []*Instance) (External, error) {
 			ext.Added = append(ext.Added, row)
 			continue
 		}
-		if inst.Status == Loading {
+		// An instance this process is still creating is not started until the very end
+		// of its start, and its reservation has been stored since the beginning: that row
+		// is its own, not another writer's, and nothing of the instance is read while
+		// another goroutine is starting it. The file is looked at again at the next
+		// check, in case the row was another writer's after all (a name that clashes).
+		if !inst.Started() || inst.Status == Loading {
+			skipped = true
 			continue
 		}
 		mine := inst.ToInstanceData()
@@ -114,9 +121,14 @@ func (s *Storage) External(held []*Instance) (External, error) {
 			ext.Added = append(ext.Added, row)
 			continue
 		}
-		if base := s.baseOf(mine); base != nil && changedElsewhere(*base, row) {
+		// A change counts only if this process does not already show it: a creator that
+		// has just stored the real state has not yet noted it as its base.
+		if base := s.baseOf(mine); base != nil && changedElsewhere(*base, row) && changedElsewhere(mine, row) {
 			ext.Changed = append(ext.Changed, row)
 		}
+	}
+	if skipped {
+		s.Recheck()
 	}
 	for _, inst := range held {
 		if !inst.Started() || storedTitles[inst.Title] || inst.Status == Loading {

@@ -269,11 +269,13 @@ func updateState(fn func(state *State) error, replaceCorrupt bool) error {
 }
 
 // Stamp identifies a version of the state file cheaply: its modification time and its
-// size. Every writer replaces the file by renaming a new one over it, so the stamp
-// changes with every write, and reading it costs one stat.
+// size, and where the system has one, its inode. Every writer replaces the file by
+// renaming a new one over it, so the inode changes even when a filesystem dates files
+// too coarsely to tell two writes apart. Reading the stamp costs one stat.
 type Stamp struct {
 	ModNano int64
 	Size    int64
+	Inode   uint64
 }
 
 // StateFileStamp returns the stamp of the state file. A file that does not exist has
@@ -297,7 +299,7 @@ func StateFileStamp() (Stamp, error) {
 		}
 		return Stamp{}, fmt.Errorf("failed to stat state file: %w", err)
 	}
-	return Stamp{ModNano: info.ModTime().UnixNano(), Size: info.Size()}, nil
+	return Stamp{ModNano: info.ModTime().UnixNano(), Size: info.Size(), Inode: inodeOf(info)}, nil
 }
 
 // InstancesStamp is the stamp of the file the instances are stored in.

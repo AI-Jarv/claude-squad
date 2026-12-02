@@ -103,6 +103,116 @@ func TestExternalInstanceBeingStartedIsLeftAlone(t *testing.T) {
 	assert.True(t, ext.Empty())
 }
 
+// The agent the dashboard is creating itself: its instance is not started (and is
+// Loading) until the very end of its start, while its reservation has been stored from
+// the beginning. That row is its own; it must not come back as an agent added elsewhere,
+// which would put a second row of that name in the list.
+func TestExternalOwnCreationInFlightIsNotAddedAgain(t *testing.T) {
+	realStorage(t)
+	writeStateFileDirectly(t, extA)
+	dashboard := loaded(t)
+
+	creating := &Instance{Title: "b", Path: extB.Path, Branch: extB.Branch, Status: Loading,
+		CreatedAt: extB.CreatedAt, Program: extB.Program} // not started
+	reservation := extB
+	reservation.Creating = true
+	require.NoError(t, dashboard.InsertInstanceData(reservation, 0))
+
+	ext, err := dashboard.External([]*Instance{heldInstance(extA), creating})
+	require.NoError(t, err)
+	assert.True(t, ext.Empty(), "got %+v", ext)
+
+	// Also when it is started but still Loading, and when the stamp is read again.
+	creating.started = true
+	for i := 0; i < 3; i++ {
+		ext, err = dashboard.External([]*Instance{heldInstance(extA), creating})
+		require.NoError(t, err)
+		assert.True(t, ext.Empty(), "got %+v", ext)
+	}
+}
+
+// The whole creation, with a check at every point where the dashboard's tick could
+// land: before the reservation, once it is stored, while the worktree and the session
+// are made, and after the real state is stored.
+func TestExternalAcrossTheDashboardsOwnCreation(t *testing.T) {
+	s := realStorage(t)
+	repo := newRepo(t)
+	f := newFakeTmux(t)
+	instance := newInstanceFor(t, f, InstanceOptions{Title: "agent", Path: repo})
+	instance.SetStatus(Loading)
+	list := []*Instance{instance}
+
+	ext, err := s.External(list)
+	require.NoError(t, err)
+	require.True(t, ext.Empty(), "before the reservation: %+v", ext)
+
+	var midway []External
+	check := func() {
+		e, err := s.External(list)
+		require.NoError(t, err)
+		midway = append(midway, e)
+	}
+	f.onNewSession = check // the reservation is stored, the worktree is made
+	f.onAttach = check     // the session exists, the instance is not started yet
+	require.NoError(t, StartNewInstance(s, instance, 10))
+	require.Len(t, midway, 2)
+	for i, e := range midway {
+		assert.True(t, e.Empty(), "tick %d during the creation: %+v", i, e)
+	}
+	require.True(t, instance.Started())
+	require.Contains(t, titlesOnDisk(t), "agent")
+
+	for i := 0; i < 3; i++ {
+		ext, err = s.External(list)
+		require.NoError(t, err)
+		assert.True(t, ext.Empty(), "tick %d after the creation: %+v", i, ext)
+	}
+}
+
+// A creator has stored the real state but has not yet noted it as its base (the two
+// are not one step): the stored row then differs from the base, yet the instance held
+// already shows it, so nothing is rebuilt.
+func TestExternalDoesNotRebuildWhatThisProcessAlreadyShows(t *testing.T) {
+	realStorage(t)
+	reservation := extA
+	reservation.Creating = true
+	reservation.Status = Paused
+	writeStateFileDirectly(t, reservation)
+	dashboard := loaded(t) // base: the reservation
+
+	real := extA
+	real.Status = Running
+	writeStateFileDirectly(t, real)
+
+	ext, err := dashboard.External(held(real))
+	require.NoError(t, err)
+	assert.True(t, ext.Empty(), "got %+v", ext)
+
+	// While an instance still showing the reservation is changed, as before.
+	ext, err = dashboard.External(held(reservation))
+	require.NoError(t, err)
+	assert.Len(t, ext.Changed, 1)
+}
+
+// A row of another writer whose name clashes with the one a user is creating is not
+// lost: it is read again, and appears once the creation is over.
+func TestExternalClashingRowAppearsOnceTheCreationEnds(t *testing.T) {
+	realStorage(t)
+	writeStateFileDirectly(t, extA)
+	dashboard := loaded(t)
+	typing := &Instance{Title: "b", Status: Loading} // not started
+
+	writeStateFileDirectly(t, extA, extB) // another process made b
+	ext, err := dashboard.External([]*Instance{heldInstance(extA), typing})
+	require.NoError(t, err)
+	assert.True(t, ext.Empty(), "left alone while this process is creating b")
+
+	ext, err = dashboard.External([]*Instance{heldInstance(extA)}) // the creation failed
+	require.NoError(t, err)
+	require.Len(t, ext.Added, 1, "read again, with no change to the file")
+	assert.Equal(t, "b", ext.Added[0].Title)
+}
+
 func TestExternalTitleUsedAgainIsARemovalAndAnAddition(t *testing.T) {
 	realStorage(t)
 	writeStateFileDirectly(t, extA)

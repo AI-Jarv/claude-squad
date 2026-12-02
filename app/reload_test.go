@@ -291,6 +291,28 @@ func TestReloadLeavesUnchangedAgentsAlone(t *testing.T) {
 	assert.Same(t, c, h.findInstance("c"))
 }
 
+// The agent the dashboard is creating itself has a reservation in the stored list and
+// is not started, and Loading, until the end: the tick that lands then must not add the
+// reservation as a second row of that name.
+func TestReloadDuringTheDashboardsOwnCreation(t *testing.T) {
+	h := dashboardWith(t, row("a"))
+	creating, err := session.NewInstance(session.InstanceOptions{Title: "b", Path: "/repo", Program: "claude"})
+	require.NoError(t, err)
+	creating.SetStatus(session.Loading)
+	h.list.AddInstance(creating)()
+
+	reservation := row("b")
+	reservation.CreatedAt = creating.CreatedAt
+	reservation.Creating = true
+	require.NoError(t, h.storage.InsertInstanceData(reservation, 0)) // StartNewInstance, step 1
+
+	for i := 0; i < 3; i++ { // the ticks that land while it is being created
+		assert.False(t, h.reloadStored(), "tick %d", i)
+		assert.Equal(t, []string{"a", "b"}, titlesInList(h), "no second row of that name, tick %d", i)
+	}
+	assert.Same(t, creating, h.list.GetInstances()[1])
+}
+
 func TestStoreTickKeepsTicking(t *testing.T) {
 	h := dashboardWith(t, row("a"))
 	_, cmd := h.Update(storeTickMsg{})
