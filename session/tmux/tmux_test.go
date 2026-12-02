@@ -429,6 +429,10 @@ func TestTmuxCommandsUseExactTargets(t *testing.T) {
 	require.NoError(t, err)
 	_, err = session.CapturePaneContentWithOptions("-", "-")
 	require.NoError(t, err)
+	_, err = session.CapturePaneVisual()
+	require.NoError(t, err)
+	_, err = session.CapturePaneHistoryVisual()
+	require.NoError(t, err)
 	require.NoError(t, session.Close())
 
 	require.Equal(t, "tmux attach-session -t =claudesquad_a", cmd2.ToString(ptyFactory.cmds[1]))
@@ -437,6 +441,10 @@ func TestTmuxCommandsUseExactTargets(t *testing.T) {
 	require.Contains(t, log, "tmux set-option -t =claudesquad_a: mouse on")
 	require.Contains(t, log, "tmux capture-pane -p -e -J -t =claudesquad_a:")
 	require.Contains(t, log, "tmux capture-pane -p -e -J -S - -E - -t =claudesquad_a:")
+	// The preview captures do not join wrapped lines (-J): a joined line is wider than
+	// the pane and would be cut off by the preview.
+	require.Contains(t, log, "tmux capture-pane -p -e -t =claudesquad_a:")
+	require.Contains(t, log, "tmux capture-pane -p -e -S - -E - -t =claudesquad_a:")
 	require.Contains(t, log, "tmux kill-session -t =claudesquad_a")
 	for _, c := range log {
 		require.NotContains(t, c, "-t claudesquad_a", "a plain target is a prefix match")

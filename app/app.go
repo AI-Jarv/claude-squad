@@ -58,6 +58,10 @@ type home struct {
 	autoYes bool
 	// quitSaveFailed is set when the save on quit has failed once.
 	quitSaveFailed bool
+	// lastWindowSize is the last size bubbletea reported. An attach resizes every
+	// session to the real terminal and bubbletea reports no change when it ends, so the
+	// sizes are put back from this, at once, when an attach returns.
+	lastWindowSize tea.WindowSizeMsg
 
 	// storage is the interface for saving/loading data to/from the app's state
 	storage *session.Storage
@@ -157,6 +161,7 @@ func newHome(ctx context.Context, program string, autoYes bool) *home {
 // updateHandleWindowSizeEvent sets the sizes of the components.
 // The components will try to render inside their bounds.
 func (m *home) updateHandleWindowSizeEvent(msg tea.WindowSizeMsg) {
+	m.lastWindowSize = msg
 	// List takes 30% of width, preview takes 70%
 	listWidth := int(float32(msg.Width) * 0.3)
 	tabsWidth := msg.Width - listWidth
@@ -611,8 +616,8 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 	// Check if Escape key was pressed and we're not in the diff tab (meaning we're in preview tab)
 	// Always check for escape key first to ensure it doesn't get intercepted elsewhere
 	if msg.Type == tea.KeyEsc {
-		// If in preview tab and in scroll mode, exit scroll mode
-		if m.tabbedWindow.IsInPreviewTab() && m.tabbedWindow.IsPreviewInScrollMode() {
+		// If the preview is in scroll mode, exit it, whatever tab is showing
+		if m.tabbedWindow.IsPreviewInScrollMode() {
 			// Use the selected instance from the list
 			selected := m.list.GetSelectedInstance()
 			err := m.tabbedWindow.ResetPreviewToNormalMode(selected)
@@ -855,7 +860,7 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 					return
 				}
 				<-ch
-				m.state = stateDefault
+				m.afterAttach()
 			})
 			return m, nil
 		}
@@ -867,13 +872,23 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 				return
 			}
 			<-ch
-			m.state = stateDefault
+			m.afterAttach()
 			m.instanceChanged()
 		})
 		return m, nil
 	default:
 		return m, nil
 	}
+}
+
+// afterAttach runs when an attach has returned: the attach sized the sessions to the
+// real terminal, so put them back to the sizes of the panes, and show the instance live.
+func (m *home) afterAttach() {
+	m.state = stateDefault
+	if m.lastWindowSize.Width > 0 && m.lastWindowSize.Height > 0 {
+		m.updateHandleWindowSizeEvent(m.lastWindowSize)
+	}
+	m.tabbedWindow.ExitPreviewScroll()
 }
 
 // instanceChanged updates the preview pane, menu, and diff pane based on the selected instance. It returns an error

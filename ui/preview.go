@@ -3,6 +3,7 @@ package ui
 import (
 	"claude-squad/session"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/viewport"
@@ -12,13 +13,25 @@ import (
 var previewPaneStyle = lipgloss.NewStyle().
 	Foreground(lipgloss.AdaptiveColor{Light: "#1a1a1a", Dark: "#dddddd"})
 
+// scrollIndicatorStyle is the fixed line shown at the bottom of the pane while it is
+// in scroll mode. It is drawn outside the scrolled content, so it cannot scroll away.
+var scrollIndicatorStyle = lipgloss.NewStyle().
+	Bold(true).
+	Foreground(lipgloss.AdaptiveColor{Light: "#1a1a1a", Dark: "#1a1a1a"}).
+	Background(lipgloss.AdaptiveColor{Light: "#FFD700", Dark: "#FFD700"})
+
+const scrollIndicatorText = "SCROLL MODE: frozen, not live. Esc or scroll to the bottom for the live view"
+
 type PreviewPane struct {
 	width  int
 	height int
 
 	previewState previewState
 	isScrolling  bool
-	viewport     viewport.Model
+	// scrollInstance is the instance the scroll snapshot belongs to. The pane is shared
+	// by every instance, so scroll mode ends when another one is shown.
+	scrollInstance *session.Instance
+	viewport       viewport.Model
 }
 
 type previewState struct {
@@ -38,19 +51,54 @@ func (p *PreviewPane) SetSize(width, maxHeight int) {
 	p.width = width
 	p.height = maxHeight
 	p.viewport.Width = width
-	p.viewport.Height = maxHeight
+	// One row is the scroll indicator.
+	p.viewport.Height = maxHeight - 1
+	if p.viewport.Height < 0 {
+		p.viewport.Height = 0
+	}
 }
 
 // setFallbackState sets the preview state with fallback text and a message
 func (p *PreviewPane) setFallbackState(message string) {
+	// The snapshot of a scrolled instance is of no use under a fallback message.
+	p.leaveScrollMode()
 	p.previewState = previewState{
 		fallback: true,
 		text:     lipgloss.JoinVertical(lipgloss.Center, FallBackText, "", message),
 	}
 }
 
+// leaveScrollMode ends scroll mode without reading the instance: the next
+// UpdateContent shows it live.
+func (p *PreviewPane) leaveScrollMode() {
+	p.isScrolling = false
+	p.scrollInstance = nil
+	p.viewport.SetContent("")
+	p.viewport.GotoTop()
+}
+
+// enterScrollMode captures the instance's whole history into the viewport, at the
+// bottom, and freezes the pane on it.
+func (p *PreviewPane) enterScrollMode(instance *session.Instance) error {
+	content, err := instance.PreviewFullHistory()
+	if err != nil {
+		return err
+	}
+	p.viewport.SetContent(strings.TrimRight(content, "\n"))
+	p.viewport.GotoBottom()
+	p.isScrolling = true
+	p.scrollInstance = instance
+	return nil
+}
+
 // Updates the preview pane content with the tmux pane content
 func (p *PreviewPane) UpdateContent(instance *session.Instance) error {
+	// Scroll mode belongs to the instance it was entered on. A pane that went on
+	// showing another instance's frozen history would look stuck on every session.
+	if p.isScrolling && instance != p.scrollInstance {
+		p.leaveScrollMode()
+	}
+
 	switch {
 	case instance == nil:
 		p.setFallbackState("No agents running yet. Spin up a new instance with 'n' to get started!")
@@ -75,44 +123,61 @@ func (p *PreviewPane) UpdateContent(instance *session.Instance) error {
 		return nil
 	}
 
-	var content string
-	var err error
+	// A scrolled pane keeps its snapshot until the user leaves scroll mode.
+	if p.isScrolling {
+		return nil
+	}
 
-	// If in scroll mode but haven't captured content yet, do it now
-	if p.isScrolling && p.viewport.Height > 0 && len(p.viewport.View()) == 0 {
-		// Capture full pane content including scrollback history using capture-pane -p -S -
-		content, err = instance.PreviewFullHistory()
-		if err != nil {
-			return err
+	content, err := instance.Preview()
+	if err != nil {
+		return err
+	}
+
+	// Always update the preview state with content, even if empty
+	// This ensures that newly created instances will display their content immediately
+	if len(content) == 0 && !instance.Started() {
+		p.setFallbackState("Please enter a name for the instance.")
+	} else {
+		// Update the preview state with the current content
+		p.previewState = previewState{
+			fallback: false,
+			text:     content,
 		}
+	}
+	return nil
+}
 
-		// Set content in the viewport
-		footer := lipgloss.NewStyle().
-			Foreground(lipgloss.AdaptiveColor{Light: "#808080", Dark: "#808080"}).
-			Render("ESC to exit scroll mode")
+var ansiSeq = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
 
-		p.viewport.SetContent(lipgloss.JoinVertical(lipgloss.Left, content, footer))
-	} else if !p.isScrolling {
-		// In normal mode, use the usual preview
-		content, err = instance.Preview()
-		if err != nil {
-			return err
-		}
-
-		// Always update the preview state with content, even if empty
-		// This ensures that newly created instances will display their content immediately
-		if len(content) == 0 && !instance.Started() {
-			p.setFallbackState("Please enter a name for the instance.")
-		} else {
-			// Update the preview state with the current content
-			p.previewState = previewState{
-				fallback: false,
-				text:     content,
+// renderLive fits a tmux pane capture into width x height cells. It keeps the bottom
+// rows, where the prompt and the newest output are, cuts lines that are wider than the
+// pane instead of letting them wrap into extra rows, ignores the blank rows a capture
+// ends with, and pads short content with blank rows so the result is exactly height
+// rows.
+func renderLive(text string, width, height int) string {
+	if height <= 0 {
+		return ""
+	}
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	// A capture ends with a newline and with the blank rows under the cursor.
+	for len(lines) > 0 && strings.TrimSpace(ansiSeq.ReplaceAllString(lines[len(lines)-1], "")) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) > height {
+		lines = lines[len(lines)-height:]
+	}
+	if width > 0 {
+		cut := lipgloss.NewStyle().MaxWidth(width)
+		for i, l := range lines {
+			if lipgloss.Width(l) > width {
+				lines[i] = cut.Render(l)
 			}
 		}
 	}
-
-	return nil
+	for len(lines) < height {
+		lines = append(lines, "")
+	}
+	return strings.Join(lines, "\n")
 }
 
 // Returns the preview pane content as a string.
@@ -154,60 +219,27 @@ func (p *PreviewPane) String() string {
 			Render(strings.Join(lines, ""))
 	}
 
-	// If in copy mode, use the viewport to display scrollable content
+	// In scroll mode the viewport shows the frozen history, with a fixed line under it
+	// that says so.
 	if p.isScrolling {
-		return p.viewport.View()
+		indicator := scrollIndicatorStyle.Width(p.width).MaxWidth(p.width).Render(scrollIndicatorText)
+		return lipgloss.JoinVertical(lipgloss.Left, p.viewport.View(), indicator)
 	}
 
-	// Normal mode display
-	// Calculate available height accounting for border and margin
-	availableHeight := p.height - 1 //  1 for ellipsis
-
-	lines := strings.Split(p.previewState.text, "\n")
-
-	// Truncate if we have more lines than available height
-	if availableHeight > 0 {
-		if len(lines) > availableHeight {
-			lines = lines[:availableHeight]
-			lines = append(lines, "...")
-		} else {
-			// Pad with empty lines to fill available height
-			padding := availableHeight - len(lines)
-			lines = append(lines, make([]string, padding)...)
-		}
-	}
-
-	content := strings.Join(lines, "\n")
-	rendered := previewPaneStyle.Width(p.width).Render(content)
-	return rendered
+	return previewPaneStyle.Width(p.width).Render(renderLive(p.previewState.text, p.width, p.height))
 }
 
-// ScrollUp scrolls up in the viewport
+// IsScrolling reports whether the pane is in scroll mode.
+func (p *PreviewPane) IsScrolling() bool { return p.isScrolling }
+
+// ScrollUp scrolls up in the viewport. From the live view it enters scroll mode first.
 func (p *PreviewPane) ScrollUp(instance *session.Instance) error {
 	if instance == nil || instance.Status == session.Paused {
 		return nil
 	}
 
 	if !p.isScrolling {
-		// Entering scroll mode - capture entire pane content including scrollback history
-		content, err := instance.PreviewFullHistory()
-		if err != nil {
-			return err
-		}
-
-		// Set content in the viewport
-		footer := lipgloss.NewStyle().
-			Foreground(lipgloss.AdaptiveColor{Light: "#808080", Dark: "#808080"}).
-			Render("ESC to exit scroll mode")
-
-		contentWithFooter := lipgloss.JoinVertical(lipgloss.Left, content, footer)
-		p.viewport.SetContent(contentWithFooter)
-
-		// Position the viewport at the bottom initially
-		p.viewport.GotoBottom()
-
-		p.isScrolling = true
-		return nil
+		return p.enterScrollMode(instance)
 	}
 
 	// Already in scroll mode, just scroll the viewport
@@ -215,58 +247,36 @@ func (p *PreviewPane) ScrollUp(instance *session.Instance) error {
 	return nil
 }
 
-// ScrollDown scrolls down in the viewport
+// ScrollDown scrolls down in the viewport. It does nothing from the live view, which
+// is already at the bottom: a wheel turned that way must not freeze the pane. Reaching
+// the bottom of the history ends scroll mode and the pane is live again.
 func (p *PreviewPane) ScrollDown(instance *session.Instance) error {
-	if instance == nil || instance.Status == session.Paused {
+	if instance == nil || instance.Status == session.Paused || !p.isScrolling {
 		return nil
 	}
 
-	if !p.isScrolling {
-		// Entering scroll mode - capture entire pane content including scrollback history
-		content, err := instance.PreviewFullHistory()
-		if err != nil {
-			return err
-		}
-
-		// Set content in the viewport
-		footer := lipgloss.NewStyle().
-			Foreground(lipgloss.AdaptiveColor{Light: "#808080", Dark: "#808080"}).
-			Render("ESC to exit scroll mode")
-
-		contentWithFooter := lipgloss.JoinVertical(lipgloss.Left, content, footer)
-		p.viewport.SetContent(contentWithFooter)
-
-		// Position the viewport at the bottom initially
-		p.viewport.GotoBottom()
-
-		p.isScrolling = true
-		return nil
-	}
-
-	// Already in copy mode, just scroll the viewport
 	p.viewport.LineDown(1)
+	if p.viewport.AtBottom() {
+		return p.ResetToNormalMode(instance)
+	}
 	return nil
 }
 
 // ResetToNormalMode exits scroll mode and returns to normal mode
 func (p *PreviewPane) ResetToNormalMode(instance *session.Instance) error {
+	if !p.isScrolling {
+		return nil
+	}
+	p.leaveScrollMode()
 	if instance == nil || instance.Status == session.Paused {
 		return nil
 	}
 
-	if p.isScrolling {
-		p.isScrolling = false
-		// Reset viewport
-		p.viewport.SetContent("")
-		p.viewport.GotoTop()
-
-		// Immediately update content instead of waiting for next UpdateContent call
-		content, err := instance.Preview()
-		if err != nil {
-			return err
-		}
-		p.previewState.text = content
+	// Immediately update content instead of waiting for next UpdateContent call
+	content, err := instance.Preview()
+	if err != nil {
+		return err
 	}
-
+	p.previewState = previewState{fallback: false, text: content}
 	return nil
 }

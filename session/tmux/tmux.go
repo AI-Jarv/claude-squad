@@ -959,6 +959,15 @@ func (t *TmuxSession) Detach() {
 		t.wg = nil
 	}()
 
+	// Order matters. The goroutines Attach started (the output copy and the window
+	// size monitor) must be gone before Restore replaces t.ptmx: until then the monitor
+	// resizes whatever t.ptmx is, and the copy would report the closed pty as a session
+	// that ended without detaching. So: tell them it is a normal detach, close the
+	// pty so the copy returns, wait for all of them, and only then restore.
+	// This runs on the stdin goroutine, which is not in the wait group, so waiting
+	// here cannot deadlock.
+	t.cancel()
+
 	// Close the attached pty session.
 	err := t.ptmx.Close()
 	if err != nil {
@@ -968,18 +977,15 @@ func (t *TmuxSession) Detach() {
 		log.ErrorLog.Println(msg)
 		panic(msg)
 	}
-	// Attach goroutines should die on EOF due to the ptmx closing. Call
-	// t.Restore to set a new t.ptmx.
+	t.wg.Wait()
+
+	// Call t.Restore to set a new t.ptmx.
 	if err = t.Restore(); err != nil {
 		// This is a fatal error. Our invariant that a started TmuxSession always has a valid ptmx is violated.
 		msg := fmt.Sprintf("error closing attach pty session: %v", err)
 		log.ErrorLog.Println(msg)
 		panic(msg)
 	}
-
-	// Cancel goroutines created by Attach.
-	t.cancel()
-	t.wg.Wait()
 }
 
 // Release closes this process's connection to the session (the pty running
@@ -1090,6 +1096,29 @@ func (t *TmuxSession) CapturePaneContent() (string, error) {
 	output, err := t.cmdExec.Output(cmd)
 	if err != nil {
 		return "", fmt.Errorf("error capturing pane content: %v", err)
+	}
+	return string(output), nil
+}
+
+// CapturePaneVisual captures the pane as it is laid out on screen: unlike
+// CapturePaneContent it does not join wrapped lines (-J), so no row is wider than the
+// pane and a preview can show it without cutting text off.
+func (t *TmuxSession) CapturePaneVisual() (string, error) {
+	cmd := exec.Command("tmux", "capture-pane", "-p", "-e", "-t", t.exactTarget()+":")
+	output, err := t.cmdExec.Output(cmd)
+	if err != nil {
+		return "", fmt.Errorf("error capturing pane content: %v", err)
+	}
+	return string(output), nil
+}
+
+// CapturePaneHistoryVisual captures the whole scrollback and the screen, like
+// CapturePaneVisual does for the screen alone: wrapped lines stay as laid out.
+func (t *TmuxSession) CapturePaneHistoryVisual() (string, error) {
+	cmd := exec.Command("tmux", "capture-pane", "-p", "-e", "-S", "-", "-E", "-", "-t", t.exactTarget()+":")
+	output, err := t.cmdExec.Output(cmd)
+	if err != nil {
+		return "", fmt.Errorf("failed to capture tmux pane history: %v", err)
 	}
 	return string(output), nil
 }

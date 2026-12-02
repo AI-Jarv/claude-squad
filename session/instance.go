@@ -494,7 +494,7 @@ func (i *Instance) Preview() (string, error) {
 	if !i.started || i.Status == Paused {
 		return "", nil
 	}
-	return i.tmuxSession.CapturePaneContent()
+	return i.tmuxSession.CapturePaneVisual()
 }
 
 func (i *Instance) HasUpdated() (updated bool, hasPrompt bool) {
@@ -871,7 +871,7 @@ func (i *Instance) PreviewFullHistory() (string, error) {
 	if !i.started || i.Status == Paused {
 		return "", nil
 	}
-	return i.tmuxSession.CapturePaneContentWithOptions("-", "-")
+	return i.tmuxSession.CapturePaneHistoryVisual()
 }
 
 // SetTmuxSession sets the tmux session for testing purposes

@@ -100,7 +100,16 @@ func (w *TabbedWindow) GetPreviewSize() (width, height int) {
 }
 
 func (w *TabbedWindow) Toggle() {
+	// A frozen preview must not be waiting when the user comes back to the tab.
+	w.preview.leaveScrollMode()
 	w.activeTab = (w.activeTab + 1) % len(w.tabs)
+}
+
+// ExitPreviewScroll ends the preview's scroll mode, from any tab, without reading the
+// instance: the next UpdatePreview shows it live. Use it when the selection changes or
+// the terminal is handed to an attach.
+func (w *TabbedWindow) ExitPreviewScroll() {
+	w.preview.leaveScrollMode()
 }
 
 // UpdatePreview updates the content of the preview pane. instance may be nil.
