@@ -31,6 +31,8 @@ type fakeTmux struct {
 	lastID int
 	cmds   []string
 	ptys   []*os.File
+	// restarts counts the times the server was restarted (see restart).
+	restarts int
 
 	// failNewSession and failAttach make that pty start fail; failKill makes
 	// kill-session fail. goneAtAttach ends every session when the attach fails, as
@@ -57,7 +59,26 @@ func (f *fakeTmux) output(cmd *exec.Cmd) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.cmds = append(f.cmds, strings.Join(cmd.Args, " "))
+	if cmd.Args[1] == "display-message" {
+		// display-message -p -t <id> "#{pid} #{start_time}" names the server the id is on.
+		if _, ok := f.named(cmd.Args[4]); !ok {
+			return nil, fmt.Errorf("can't find session")
+		}
+		return []byte(f.serverID() + "\n"), nil
+	}
 	return []byte("output"), nil
+}
+
+// serverID is what #{pid} #{start_time} gives on this fake server.
+func (f *fakeTmux) serverID() string { return fmt.Sprintf("4242 %d", 1000+f.restarts) }
+
+// restart ends the server and starts another: every session is gone, and ids count
+// from $1 again, as on a new tmux server.
+func (f *fakeTmux) restart() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.restarts++
+	f.live, f.ids, f.lastID = map[string]bool{}, map[string]string{}, 0
 }
 
 // addSession makes a session of that name with a new id, as any tmux user can. If
@@ -130,7 +151,7 @@ func (f *fakeTmux) Start(cmd *exec.Cmd) (*os.File, error) {
 		f.ids[cmd.Args[4]] = fmt.Sprintf("$%d", f.lastID)
 		// new-session -P prints the id of the session it made.
 		if !f.noID && cmd.Stdout != nil {
-			fmt.Fprintln(cmd.Stdout, f.ids[cmd.Args[4]])
+			fmt.Fprintln(cmd.Stdout, f.ids[cmd.Args[4]]+" "+f.serverID())
 		}
 	case "attach-session":
 		if f.failAttach {
@@ -320,6 +341,30 @@ func TestStartNewInstanceRefusesAnExistingBranch(t *testing.T) {
 		assert.True(t, branchExists(repo, "feature/keep"))
 		requireNothingLeft(t, f, repo, instance)
 	})
+}
+
+// The tmux server restarts after the creator made its session, and the new server
+// gives the same id ($1) to a session of someone else. The rollback must not kill it:
+// the session it made died with the old server.
+func TestRollbackDoesNotKillAnIdOfARestartedServer(t *testing.T) {
+	s := realStorage(t)
+	repo := newRepo(t)
+	f := newFakeTmux(t)
+	instance := newInstanceFor(t, f, InstanceOptions{Title: "restarted", Path: repo})
+	f.failAttach = true
+	f.onAttach = func() {
+		f.restart()
+		f.addSession("claudesquad_other")
+	}
+
+	err := StartNewInstance(s, instance, 10)
+	require.Error(t, err)
+	assert.Equal(t, "$1", f.ids["claudesquad_other"], "the other session has the id the creator's session had")
+	assert.Empty(t, f.issued("kill-session"), "an id of another server is not killed")
+	assert.Equal(t, []string{"claudesquad_other"}, f.liveSessions())
+	assert.NotContains(t, err.Error(), "left behind")
+	assert.False(t, branchExists(repo, instance.Branch))
+	assert.NoDirExists(t, instance.GetWorktreePath())
 }
 
 func TestAFailedStartLeavesNothingBehind(t *testing.T) {

@@ -88,7 +88,7 @@ func TestStartTmuxSession(t *testing.T) {
 	err := session.Start(workdir)
 	require.NoError(t, err)
 	require.Equal(t, 2, len(ptyFactory.cmds))
-	require.Equal(t, fmt.Sprintf("tmux new-session -d -s claudesquad_test-session -c %s -P -F #{session_id} claude", workdir),
+	require.Equal(t, fmt.Sprintf("tmux new-session -d -s claudesquad_test-session -c %s -P -F #{session_id} #{pid} #{start_time} claude", workdir),
 		cmd2.ToString(ptyFactory.cmds[0]))
 	require.Equal(t, "tmux attach-session -t =claudesquad_test-session",
 		cmd2.ToString(ptyFactory.cmds[1]))
@@ -387,7 +387,7 @@ func TestStartContinueTmuxSession(t *testing.T) {
 
 	require.NoError(t, session.StartContinue(workdir))
 	require.Equal(t,
-		fmt.Sprintf("tmux new-session -d -s claudesquad_test-session -c %s -P -F #{session_id} claude --continue || claude", workdir),
+		fmt.Sprintf("tmux new-session -d -s claudesquad_test-session -c %s -P -F #{session_id} #{pid} #{start_time} claude --continue || claude", workdir),
 		cmd2.ToString(ptyFactory.cmds[0]))
 }
 
@@ -403,6 +403,9 @@ func recordingExec(log *[]string, sessionExists func() bool) cmd_test.MockCmdExe
 		},
 		OutputFunc: func(cmd *exec.Cmd) ([]byte, error) {
 			*log = append(*log, cmd2.ToString(cmd))
+			if strings.Contains(cmd.String(), "display-message") {
+				return []byte("4242 1000\n"), nil // the server printed as made the session
+			}
 			return []byte("output"), nil
 		},
 	}
@@ -510,7 +513,7 @@ func TestReleaseClosesThePtyAndKeepsTheSession(t *testing.T) {
 func TestCloseCreatedKillsByIdOnly(t *testing.T) {
 	var log []string
 	ptyFactory := NewMockPtyFactory(t)
-	ptyFactory.printed = "$7"
+	ptyFactory.printed = "$7 4242 1000"
 	polls := 0
 	session := newTmuxSession("mine", "claude", ptyFactory, recordingExec(&log, func() bool {
 		polls++
@@ -525,13 +528,58 @@ func TestCloseCreatedKillsByIdOnly(t *testing.T) {
 	}
 	log = nil
 
+	// The kill is of that id on that server: the server is checked first, by id.
 	require.NoError(t, session.CloseCreated())
-	require.Equal(t, []string{"tmux kill-session -t $7"}, log)
+	require.Equal(t, []string{
+		"tmux display-message -p -t $7 #{pid} #{start_time}",
+		"tmux kill-session -t $7",
+	}, log)
 	require.False(t, session.Created())
 
 	// Nothing more to undo.
 	log = nil
 	require.NoError(t, session.CloseCreated())
+	require.Empty(t, log)
+}
+
+// The tmux server restarts after the session was made, and the new server hands out
+// the same id to a session of someone else. Undoing the creation must not kill it.
+func TestCloseCreatedDoesNotKillAnIdOfAnotherServer(t *testing.T) {
+	var log []string
+	ptyFactory := NewMockPtyFactory(t)
+	ptyFactory.printed = "$7 4242 1000"
+	polls := 0
+	rec := recordingExec(&log, func() bool {
+		polls++
+		return polls > 1
+	})
+	rec.OutputFunc = func(cmd *exec.Cmd) ([]byte, error) {
+		log = append(log, cmd2.ToString(cmd))
+		return []byte("5151 2000\n"), nil // a different server owns $7 now
+	}
+	session := newTmuxSession("mine", "claude", ptyFactory, rec)
+	require.NoError(t, session.Start(t.TempDir()))
+	log = nil
+
+	require.NoError(t, session.CloseCreated(), "what was made died with its server: nothing is left")
+	require.Equal(t, []string{"tmux display-message -p -t $7 #{pid} #{start_time}"}, log)
+	require.False(t, session.Created())
+}
+
+// A server that printed no identity cannot be told from another: nothing is killed.
+func TestCloseCreatedWithoutAServerIdKillsNothing(t *testing.T) {
+	var log []string
+	ptyFactory := NewMockPtyFactory(t)
+	ptyFactory.printed = "$7"
+	polls := 0
+	session := newTmuxSession("mine", "claude", ptyFactory, recordingExec(&log, func() bool {
+		polls++
+		return polls > 1
+	}))
+	require.NoError(t, session.Start(t.TempDir()))
+	log = nil
+
+	require.ErrorContains(t, session.CloseCreated(), "server that made it is not known")
 	require.Empty(t, log)
 }
 

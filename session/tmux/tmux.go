@@ -53,6 +53,11 @@ type TmuxSession struct {
 	// ("$3"), or "" if it printed none. A name can be taken again by another session;
 	// an id is not reused while the server runs, so undoing a creation kills by id only.
 	sessionID string
+	// serverID names the tmux server that made the session (its pid and start time, as
+	// new-session printed them), so that a kill by id is made only on that server.
+	serverID string
+	// kind is the program kind given by SetKind; "" means decide from program.
+	kind string
 	// attachCmd is the `tmux attach-session` client running in ptmx, kept so that
 	// Release can wait for it.
 	attachCmd *exec.Cmd
@@ -166,8 +171,12 @@ func (t *TmuxSession) Created() bool {
 
 var sessionIDRegex = regexp.MustCompile(`^\$[0-9]+$`)
 
-// sessionIDFormat makes new-session print the id of the session it made.
-const sessionIDFormat = "#{session_id}"
+// serverIDFormat names the tmux server: its pid and start time.
+const serverIDFormat = "#{pid} #{start_time}"
+
+// sessionIDFormat makes new-session print the id of the session it made and the
+// server it made it on.
+const sessionIDFormat = "#{session_id} " + serverIDFormat
 
 // CloseCreated undoes a creation: it lets go of the session and kills it only if this
 // process made it, and only by the id tmux gave it then. It never kills by name: by
@@ -181,6 +190,21 @@ func (t *TmuxSession) CloseCreated() error {
 	if t.sessionID == "" {
 		return fmt.Errorf("tmux session %s: not killed, because its id is not known; it may still be running", t.sanitizedName)
 	}
+	if t.serverID == "" {
+		return fmt.Errorf("tmux session %s (id %s): not killed, because the tmux server that made it is not known; it may still be running", t.sanitizedName, t.sessionID)
+	}
+	// An id is not reused while a server runs, but a server that restarted counts
+	// from $0 again. Kill the id only on the server that made it.
+	out, err := t.cmdExec.Output(exec.Command("tmux", "display-message", "-p", "-t", t.sessionID, serverIDFormat))
+	switch {
+	case err != nil:
+		// No such id here: the session is gone, and so is nothing of ours.
+	case strings.TrimSpace(string(out)) != t.serverID:
+		log.WarningLog.Printf("tmux server of session %s (id %s) is not the one that made it (%q, now %q): not killed",
+			t.sanitizedName, t.sessionID, t.serverID, strings.TrimSpace(string(out)))
+		t.created = false
+		return nil
+	}
 	if err := t.cmdExec.Run(exec.Command("tmux", "kill-session", "-t", t.sessionID)); err != nil {
 		// A session that is already gone (its program exited, or another writer
 		// killed it) cannot be killed, and is not left behind.
@@ -192,6 +216,33 @@ func (t *TmuxSession) CloseCreated() error {
 	return nil
 }
 
+// fallbackTerm is the terminal type given to a tmux client that runs under a pty when
+// the environment has none that works.
+const fallbackTerm = "xterm-256color"
+
+// withUsableTerm makes a tmux client that runs under a pty start where TERM is unset,
+// "unknown" or "dumb", as under a supervisor started by the system: such a client
+// stops with "missing or unsuitable terminal". The pty is ours and tmux's own output
+// to it is never shown, so any known type will do. It does not change what TERM the
+// program in the session sees: the session sets that itself (default-terminal).
+func withUsableTerm(c *exec.Cmd) *exec.Cmd {
+	switch os.Getenv("TERM") {
+	case "", "unknown", "dumb":
+		env := c.Env
+		if env == nil {
+			env = os.Environ()
+		}
+		kept := make([]string, 0, len(env)+1)
+		for _, kv := range env {
+			if !strings.HasPrefix(kv, "TERM=") {
+				kept = append(kept, kv)
+			}
+		}
+		c.Env = append(kept, "TERM="+fallbackTerm)
+	}
+	return c
+}
+
 func (t *TmuxSession) start(workDir string, command string) error {
 	// Check if the session already exists
 	if t.DoesSessionExist() {
@@ -201,11 +252,14 @@ func (t *TmuxSession) start(workDir string, command string) error {
 	// Create a new detached tmux session and start the program in it. new-session
 	// prints the id of the session it made (-P -F): asking for the id by name
 	// afterwards would give the id of whichever session then holds the name.
-	cmd := exec.Command("tmux", "new-session", "-d", "-s", t.sanitizedName, "-c", workDir, "-P", "-F", sessionIDFormat, command)
+	cmd := withUsableTerm(exec.Command("tmux", "new-session", "-d", "-s", t.sanitizedName, "-c", workDir, "-P", "-F", sessionIDFormat, command))
 	// The pty factory leaves a stream that is already set, so this is read through
 	// a pipe that Wait drains, not from the pty.
 	var printed bytes.Buffer
 	cmd.Stdout = &printed
+	// What tmux says when it refuses is on standard error: keep it for the error.
+	var refusal bytes.Buffer
+	cmd.Stderr = &refusal
 
 	ptmx, err := t.ptyFactory.Start(cmd)
 	if err != nil {
@@ -220,12 +274,16 @@ func (t *TmuxSession) start(workDir string, command string) error {
 	// the command, and there is nothing to wait for.)
 	if cmd.Process != nil {
 		if waitErr := cmd.Wait(); waitErr != nil {
+			if msg := strings.TrimSpace(refusal.String()); msg != "" {
+				waitErr = fmt.Errorf("%w: %s", waitErr, msg)
+			}
 			return fmt.Errorf("error starting tmux session %s: %w", t.sanitizedName, waitErr)
 		}
 	}
 	// With the id, the wait below is for this session and no other. Without it the
 	// name is all there is to wait for, and the undo kills nothing (CloseCreated).
-	id := strings.TrimSpace(printed.String())
+	id, server, _ := strings.Cut(strings.TrimSpace(printed.String()), " ")
+	server = strings.TrimSpace(server)
 	exists := t.DoesSessionExist
 	if sessionIDRegex.MatchString(id) {
 		exists = func() bool {
@@ -256,6 +314,7 @@ func (t *TmuxSession) start(workDir string, command string) error {
 	}
 	t.created = true
 	t.sessionID = id
+	t.serverID = server
 
 	// Set history limit to enable scrollback (default is 2000, we'll use 10000 for more history)
 	historyCmd := exec.Command("tmux", "set-option", "-t", t.exactTarget()+":", "history-limit", "10000")
@@ -320,15 +379,16 @@ func (t *TmuxSession) IsCliReady() bool {
 func (t *TmuxSession) hasReadyPrompt(content string) bool {
 	trimmed := strings.TrimRight(content, " \t\n\r")
 
-	switch {
-	case strings.HasSuffix(t.program, ProgramClaude):
+	switch t.programKind() {
+	case ProgramClaude:
+		// A dialog also draws the ❯ selector, but it is not the input box: whatever is
+		// typed into it answers the dialog.
+		if showsClaudeDialog(content) {
+			return false
+		}
 		// Claude shows ❯ prompt or /help text when ready
 		return strings.Contains(content, "❯") || strings.Contains(content, "/help")
-	case strings.HasPrefix(t.program, ProgramAider):
-		return strings.HasSuffix(trimmed, ">")
-	case strings.HasPrefix(t.program, ProgramGemini):
-		return strings.HasSuffix(trimmed, ">")
-	case strings.HasPrefix(t.program, ProgramCodex):
+	case ProgramAider, ProgramGemini, ProgramCodex:
 		return strings.HasSuffix(trimmed, ">")
 	default:
 		// Unknown CLI: no specific check, rely on stability fallback in WaitForCliReady
@@ -336,22 +396,57 @@ func (t *TmuxSession) hasReadyPrompt(content string) bool {
 	}
 }
 
+// claudeDialogs are texts of Claude Code's folder-trust, MCP-approval and first-run
+// screens. A screen showing one is not ready for a prompt. The list is what is known
+// to appear on them; none of these is ever answered from here.
+var claudeDialogs = []string{
+	"Do you trust the files in this folder?",
+	"Do you trust the contents of this directory?",
+	"Yes, I trust this folder",
+	"new MCP server",
+	"Choose the text style",
+	"Select login method",
+	"Do you want to use this API key?",
+	"Bypass Permissions mode",
+	"Press Enter to continue",
+}
+
+func showsClaudeDialog(content string) bool {
+	for _, d := range claudeDialogs {
+		if strings.Contains(content, d) {
+			return true
+		}
+	}
+	return false
+}
+
+// SetKind tells the session which program it runs ("claude", "aider", "gemini" or
+// "codex") when the program string does not say, as with a launcher script that execs
+// the agent. "" goes back to deciding from the program string.
+func (t *TmuxSession) SetKind(kind string) {
+	t.kind = kind
+}
+
+// programKind is the kind of program the session runs: the one it was told (SetKind),
+// else the base name of the program word, as continueCommand reads it, so
+// `claude --model x` and `/usr/bin/claude` are claude. "" is a program of unknown kind.
+func (t *TmuxSession) programKind() string {
+	kind := t.kind
+	if kind == "" {
+		kind = filepath.Base(programWord(t.program))
+	}
+	switch kind {
+	case ProgramClaude, ProgramAider, ProgramGemini, ProgramCodex:
+		return kind
+	}
+	return ""
+}
+
 // cliHasReadyDetection reports whether IsCliReady can detect the ready state of the
 // configured program. CLIs without a known ready pattern rely on the content
 // stability fallback in WaitForCliReady.
 func (t *TmuxSession) cliHasReadyDetection() bool {
-	switch {
-	case strings.HasSuffix(t.program, ProgramClaude):
-		return true
-	case strings.HasPrefix(t.program, ProgramAider):
-		return true
-	case strings.HasPrefix(t.program, ProgramGemini):
-		return true
-	case strings.HasPrefix(t.program, ProgramCodex):
-		return true
-	default:
-		return false
-	}
+	return t.programKind() != ""
 }
 
 // WaitForCliReady polls until the CLI is ready for input or the timeout expires.
@@ -362,8 +457,25 @@ func (t *TmuxSession) cliHasReadyDetection() bool {
 // stability alone.
 // Returns true if the CLI became ready, false on timeout.
 func (t *TmuxSession) WaitForCliReady(timeout time.Duration) bool {
+	return t.WaitReady(timeout) == Ready
+}
+
+// ReadyState is the outcome of WaitReady.
+type ReadyState int
+
+const (
+	// Ready: the program is ready for input.
+	Ready ReadyState = iota
+	// NotReady: the timeout passed and the session is still there.
+	NotReady
+	// SessionGone: the session ended while waiting, as when the program exited.
+	SessionGone
+)
+
+// WaitReady is WaitForCliReady that tells a timeout from a session that has ended.
+func (t *TmuxSession) WaitReady(timeout time.Duration) ReadyState {
 	if timeout <= 0 {
-		return false
+		return NotReady
 	}
 
 	const (
@@ -381,10 +493,14 @@ func (t *TmuxSession) WaitForCliReady(timeout time.Duration) bool {
 	for {
 		if !time.Now().Before(deadline) {
 			log.InfoLog.Printf("WaitForCliReady: timed out after %v for %s", timeout, t.program)
-			return false
+			return NotReady
 		}
 
 		content, err := t.CapturePaneContent()
+		if err != nil && !t.DoesSessionExist() {
+			log.InfoLog.Printf("WaitForCliReady: session %s ended while waiting", t.sanitizedName)
+			return SessionGone
+		}
 		if err != nil || strings.TrimSpace(content) == "" || (known && !t.hasReadyPrompt(content)) {
 			// A failed, blank, or prompt-less capture is not a settled input surface.
 			prevContent, stableSince = "", time.Time{}
@@ -398,10 +514,10 @@ func (t *TmuxSession) WaitForCliReady(timeout time.Duration) bool {
 				if !known {
 					log.InfoLog.Printf("WaitForCliReady: content stable for %v, assuming ready", settleWindow)
 				}
-				return true
+				return Ready
 			}
 			log.InfoLog.Printf("WaitForCliReady: timed out after %v for %s", timeout, t.program)
-			return false
+			return NotReady
 		}
 
 		sleep := interval
@@ -414,6 +530,81 @@ func (t *TmuxSession) WaitForCliReady(timeout time.Duration) bool {
 	}
 }
 
+// normalizePrompt makes line ends LF and drops the trailing ones, so that the text is
+// pasted as it reads and is submitted by the one Enter after it.
+func normalizePrompt(text string) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	return strings.TrimRight(text, "\n")
+}
+
+// runWithMessage runs a tmux command and, if it fails, returns an error that carries
+// what tmux printed on standard error. (Executor.Run drops it.)
+func (t *TmuxSession) runWithMessage(c *exec.Cmd) error {
+	_, err := t.cmdExec.Output(c)
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		if msg := strings.TrimSpace(string(exitErr.Stderr)); msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+	}
+	return err
+}
+
+// Timings of SubmitPrompt.
+var (
+	// pasteSettle is how long the program gets to take in the pasted text before Enter
+	// (see Instance.SendPrompt: Claude Code drops an Enter that arrives too early).
+	pasteSettle = 500 * time.Millisecond
+	// submitConfirmWait is how long the screen has to change after Enter.
+	submitConfirmWait = 3 * time.Second
+)
+
+// SubmitPrompt delivers text as one paste (tmux load-buffer, then paste-buffer -p,
+// which is a bracketed paste when the program asked for one), presses Enter once, and
+// waits for the screen to change. It returns nil only when it did. An error after the
+// paste means the text may be in the input box.
+func (t *TmuxSession) SubmitPrompt(text string) error {
+	text = normalizePrompt(text)
+	if strings.TrimSpace(text) == "" {
+		return errors.New("prompt is empty")
+	}
+	buffer := fmt.Sprintf("%s-%d-%d", t.sanitizedName, os.Getpid(), time.Now().UnixNano())
+
+	load := exec.Command("tmux", "load-buffer", "-b", buffer, "-")
+	load.Stdin = strings.NewReader(text)
+	if err := t.runWithMessage(load); err != nil {
+		return fmt.Errorf("error loading the prompt into a tmux buffer (nothing was pasted): %w", err)
+	}
+	// -d removes the buffer once pasted; if the paste fails, remove it here.
+	paste := exec.Command("tmux", "paste-buffer", "-p", "-d", "-b", buffer, "-t", t.exactTarget()+":")
+	if err := t.runWithMessage(paste); err != nil {
+		_ = t.cmdExec.Run(exec.Command("tmux", "delete-buffer", "-b", buffer))
+		return fmt.Errorf("error pasting the prompt: %w", err)
+	}
+
+	time.Sleep(pasteSettle)
+	pasted, err := t.CapturePaneContent()
+	if err != nil {
+		return fmt.Errorf("prompt pasted, but the screen could not be read: %w", err)
+	}
+	if err := t.runWithMessage(exec.Command("tmux", "send-keys", "-t", t.exactTarget()+":", "Enter")); err != nil {
+		return fmt.Errorf("prompt pasted, but Enter could not be sent: %w", err)
+	}
+
+	deadline := time.Now().Add(submitConfirmWait)
+	for {
+		content, err := t.CapturePaneContent()
+		if err == nil && content != pasted {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return errors.New("prompt pasted and Enter sent, but the screen did not change: it is not known that the agent took it")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 // Restore attaches to an existing session and restores the window size
 func (t *TmuxSession) Restore() error {
 	// attach-session against a missing session still forks a process successfully, so the
@@ -423,7 +614,7 @@ func (t *TmuxSession) Restore() error {
 		return ErrSessionNotFound
 	}
 
-	attachCmd := exec.Command("tmux", "attach-session", "-t", t.exactTarget())
+	attachCmd := withUsableTerm(exec.Command("tmux", "attach-session", "-t", t.exactTarget()))
 	ptmx, err := t.ptyFactory.Start(attachCmd)
 	if err != nil {
 		return fmt.Errorf("error opening PTY: %w", err)

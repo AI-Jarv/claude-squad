@@ -23,9 +23,17 @@ var globalLogFile *os.File
 // the os temp directory.
 
 func Initialize(daemon bool) {
+	if err := Open(daemon); err != nil {
+		panic(err.Error())
+	}
+}
+
+// Open is Initialize for a caller that reports a failure instead of panicking. Pair it
+// with CloseQuiet when standard output must carry nothing but a result.
+func Open(daemon bool) error {
 	f, err := os.OpenFile(logFileName, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
 	if err != nil {
-		panic(fmt.Sprintf("could not open log file: %s", err))
+		return fmt.Errorf("could not open log file: %s", err)
 	}
 
 	// Set log format to include timestamp and file/line number
@@ -40,10 +48,18 @@ func Initialize(daemon bool) {
 	ErrorLog = log.New(f, fmt.Sprintf(fmtS, "ERROR:"), log.Ldate|log.Ltime|log.Lshortfile)
 
 	globalLogFile = f
+	return nil
+}
+
+// CloseQuiet closes the log file and prints nothing.
+func CloseQuiet() {
+	if globalLogFile != nil {
+		_ = globalLogFile.Close()
+	}
 }
 
 func Close() {
-	_ = globalLogFile.Close()
+	CloseQuiet()
 	// TODO: maybe only print if verbose flag is set?
 	fmt.Println("wrote logs to " + logFileName)
 }

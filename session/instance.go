@@ -813,6 +813,35 @@ func (i *Instance) WaitForCliReady(timeout time.Duration) bool {
 	return i.tmuxSession.WaitForCliReady(timeout)
 }
 
+// WaitReady is WaitForCliReady that tells a timeout from a session that has ended.
+func (i *Instance) WaitReady(timeout time.Duration) tmux.ReadyState {
+	if !i.started || i.tmuxSession == nil {
+		return tmux.SessionGone
+	}
+	return i.tmuxSession.WaitReady(timeout)
+}
+
+// SetAgentKind tells the instance which agent its program runs ("claude", "codex"),
+// for a launcher whose name does not say. It only changes how readiness is judged.
+func (i *Instance) SetAgentKind(kind string) {
+	if i.tmuxSession != nil {
+		i.tmuxSession.SetKind(kind)
+	}
+}
+
+// SubmitPrompt pastes a prompt into the agent as one piece of text, submits it once,
+// and checks that the screen changed. Unlike SendPrompt it does not report success on
+// bytes written alone; an error means the text may be in the input box.
+func (i *Instance) SubmitPrompt(prompt string) error {
+	if !i.started {
+		return fmt.Errorf("instance not started")
+	}
+	if i.tmuxSession == nil {
+		return fmt.Errorf("tmux session not initialized")
+	}
+	return i.tmuxSession.SubmitPrompt(prompt)
+}
+
 // SendPrompt sends a prompt to the tmux session
 func (i *Instance) SendPrompt(prompt string) error {
 	if !i.started {
