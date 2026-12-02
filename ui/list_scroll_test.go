@@ -170,6 +170,21 @@ func TestListNeverDrawsMoreRowsThanItsHeight(t *testing.T) {
 	}
 }
 
+// A title wider than the list is cut, not wrapped: an agent is two rows whatever its
+// name, which the scrolling arithmetic relies on.
+func TestListAgentsStayTwoRowsWithVeryLongTitles(t *testing.T) {
+	long := strings.Repeat("w", 200)
+	l := newTestList(long+"1", long+"2", long+"3", long+"4")
+	for _, width := range []int{20, 40, 100} {
+		l.SetSize(width, 30)
+		out := l.String()
+		require.Equal(t, 30, strings.Count(out, "\n")+1, "width %d", width)
+		// Four agents, two rows each, after the four header rows.
+		lines := strings.Split(out, "\n")
+		require.Contains(t, lines[listHeaderRows+rowsPerItem*3], "4.", "the fourth agent starts 6 rows in, width %d", width)
+	}
+}
+
 func TestListWithFewRowsStillShowsTheSelection(t *testing.T) {
 	l := sizedList(10, 6) // no room for the lines above the list: one agent at least
 	l.SetSelectedInstance(7)
