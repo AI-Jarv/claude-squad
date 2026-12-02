@@ -60,28 +60,69 @@ func TestClaudeReadiness(t *testing.T) {
 		"box without a lower rule":     {testRule + "\n❯ \nfooter", false},
 		"glyph without an upper rule":  {"❯ \n" + testRule + "\nfooter", false},
 		"blank":                        {" \n\t\n", false},
+
+		// Round 4, item 10.
+		"numbered option inside the rules": {testRule + "\n❯ 1. Foo\n  2. Bar\n" + testRule + "\n  footer", false},
+		"numbered option, nbsp after ❯":    {testRule + "\n❯ 1. Foo\n  2. Bar\n" + testRule + "\n  footer", false},
+		"idle, dim placeholder":            {testRule + "\n❯ Try \"edit <filepath> to…\"\n" + testRule + "\n  ? for shortcuts", true},
+		"idle, nbsp after ❯":               {testRule + "\n❯ \n" + testRule + "\n  ? for shortcuts", true},
+
+		// Round 4, item 1: a label in the box's top border (a named session).
+		"idle, named session border": {
+			"● output\n" + strings.Repeat("─", 40) + " my-session " + strings.Repeat("─", 10) + "\n❯ \n" + testRule + "\n  ? for shortcuts", true},
+		"a label is not a rule when it is most of the line": {
+			"─────────── a very long sentence that is mostly words, not a border ──\n❯ \n" + testRule + "\n  ? for shortcuts", false},
+
+		// Round 4, item 2: the conversation above the box may quote anything.
+		"transcript quotes esc to cancel":       {"● the guard looks for \"Esc to cancel\" and \"Do you want to proceed?\"\n\n" + idleScreen(""), true},
+		"transcript quotes a numbered selector": {"● a dialog shows:\n❯ 1. Yes\n  2. No\n\n" + idleScreen(""), true},
+		"transcript quotes a whole old box":     {testRule + "\n❯ 1. Yes\n" + testRule + "\n Esc to cancel\n\n" + idleScreen(""), true},
+		"a dialog below a quoted idle box":      {idleScreen("") + "\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel", false},
+
+		// Round 4, item 4: the footer is required for readiness only.
+		"no footer yet": {testRule + "\n❯ \n" + testRule, false},
 	} {
-		s := newTmuxSession("t", "claude", NewMockPtyFactory(t), screenExec(tc.screen))
-		require.Equal(t, tc.want, s.IsCliReady(), name)
-		if !tc.want {
-			require.Equal(t, NotReady, s.WaitReady(1500*time.Millisecond), name)
-		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newTmuxSession("t", "claude", NewMockPtyFactory(t), screenExec(tc.screen))
+			require.Equal(t, tc.want, s.IsCliReady())
+			if !tc.want {
+				require.Equal(t, NotReady, s.WaitReady(1500*time.Millisecond))
+			}
+		})
 	}
-	// The deny-list is still a second guard on a screen that does have a box.
-	guarded := idleScreen("Do you trust the files in this folder?")
-	require.False(t, newTmuxSession("t", "claude", NewMockPtyFactory(t), screenExec(guarded)).IsCliReady())
+	// The deny-list is still a second guard on a screen that does have a box: its words
+	// in the footer, under the box, are not the conversation.
+	t.Run("deny-list under the box", func(t *testing.T) {
+		guarded := testRule + "\n❯ \n" + testRule + "\n  Do you want to proceed? Esc to cancel"
+		require.False(t, newTmuxSession("t", "claude", NewMockPtyFactory(t), screenExec(guarded)).IsCliReady())
+	})
 }
 
 // The kind comes from any program word whose base name is a known kind, or from SetKind.
 func TestProgramKind(t *testing.T) {
 	for program, want := range map[string]string{
-		"claude":                           "claude",
-		"claude --model x":                 "claude",
-		"/usr/local/bin/claude":            "claude",
-		"env CLAUDE_CONFIG_DIR=/x claude":  "claude",
-		"FOO=1 claude -p":                  "claude",
-		"caffeinate -i claude":             "claude",
-		"npx claude":                       "claude",
+		"claude":                          "claude",
+		"claude --model x":                "claude",
+		"/usr/local/bin/claude":           "claude",
+		"env CLAUDE_CONFIG_DIR=/x claude": "claude",
+		"FOO=1 claude -p":                 "claude",
+		"caffeinate -i claude":            "claude",
+		"npx claude":                      "claude",
+		"nice -n 10 claude":               "claude",
+		"exec claude --continue":          "claude",
+		"env X=1 caffeinate -i claude":    "claude",
+		"npx -y gemini":                   "gemini",
+		// Round 4, item 5: only the executable word counts, never an argument.
+		"llm chat -m claude":               "",
+		"some-agent --provider claude":     "",
+		"cd /work/claude && agent":         "",
+		"agent claude":                     "",
+		"sh -c claude":                     "",
+		"python claude.py":                 "",
+		"aider --model claude":             "aider",
+		"npx some-tool claude":             "",
+		"env X=claude agent":               "",
 		"/path/to/codex":                   "codex",
 		"env X=1 gemini":                   "gemini",
 		"/usr/local/bin/aider --yes":       "aider",
@@ -93,7 +134,7 @@ func TestProgramKind(t *testing.T) {
 	} {
 		s := newTmuxSession("t", program, NewMockPtyFactory(t), screenExec(""))
 		require.Equal(t, want, s.programKind(), program)
-		require.Equal(t, want, s.ProgramKind(), program)
+		require.Equal(t, want, KindOf(program, ""), program)
 	}
 
 	// A launcher that execs claude is told so.
@@ -117,6 +158,48 @@ func TestOtherKindsFallBackToAStableScreen(t *testing.T) {
 	}
 	s := newTmuxSession("t", "codex", NewMockPtyFactory(t), screenExec("codex\n>"))
 	require.True(t, s.IsCliReady())
+
+	require.Equal(t, "claude", KindOf("pool-agent lane", "claude"))
+	require.Equal(t, "", KindOf("claude", "opus"), "an explicit value that is not a kind is no kind")
+}
+
+// Round 4, item 6: a settled start-up question or option list is not an input prompt,
+// for the kinds that are not otherwise checked.
+func TestOtherKindsAreNotReadyOnAStartupQuestion(t *testing.T) {
+	for name, screen := range map[string]string{
+		"aider yes/no":     "Add .aider* to .gitignore (recommended)? (Y)es/(N)o [Yes]:",
+		"yes/no brackets":  "Continue? [y/N]",
+		"yes/no words":     "Do you trust this directory? (yes/no)",
+		"numbered options": "How do you want to sign in?\n❯ 1. Sign in with ChatGPT\n  2. Use an API key",
+		"plain numbering":  "Pick one:\n1. First\n2. Second\n",
+		"with escapes":     "\x1b[1mTrust this folder?\x1b[0m\n \x1b[36m❯\x1b[0m 1. Yes\n   2. No",
+	} {
+		for _, program := range []string{"aider", "gemini", "codex"} {
+			t.Run(program+" "+name, func(t *testing.T) {
+				t.Parallel()
+				s := newTmuxSession("t", program, NewMockPtyFactory(t), screenExec(screen))
+				require.Equal(t, NotReady, s.WaitReady(1500*time.Millisecond))
+			})
+		}
+	}
+	// One numbered line, or a numbered line in a sentence, is not a list.
+	for _, screen := range []string{"Step 1. is done\nready", "Model: gpt-5\nType a message"} {
+		s := newTmuxSession("t", "codex", NewMockPtyFactory(t), screenExec(screen))
+		require.Equal(t, Ready, s.WaitReady(3*time.Second), screen)
+	}
+	// The unknown kind keeps its old rule: the stand-in of a test is not guarded.
+	s := newTmuxSession("t", "my-agent", NewMockPtyFactory(t), screenExec("Continue? [y/N]"))
+	require.Equal(t, Ready, s.WaitReady(3*time.Second))
+}
+
+// Round 4, item 3: "esc to interrupt" counts only in the footer, under the box.
+func TestClaudeBusyReadsTheFooterOnly(t *testing.T) {
+	require.True(t, claudeBusy(boxScreen("", "esc to interrupt")))
+	require.True(t, claudeBusy(boxScreen("", "✻ Working… (12s · esc to interrupt)")))
+	require.False(t, claudeBusy(boxScreen("", "? for shortcuts")))
+	require.False(t, claudeBusy("● I will show \"esc to interrupt\" when it works\n"+boxScreen("", "? for shortcuts")))
+	require.False(t, claudeBusy(boxScreen("esc to interrupt", "? for shortcuts")), "not in the box")
+	require.False(t, claudeBusy("esc to interrupt"), "no box")
 }
 
 // Item 3: a session that ends while waiting is not a timeout.
@@ -171,6 +254,7 @@ func TestNormalizePrompt(t *testing.T) {
 type submitMock struct {
 	mu       sync.Mutex
 	before   []string
+	beforeFn func(capture int) string // if set, the screen before Enter by capture number
 	after    []string
 	entered  bool
 	captures int
@@ -198,6 +282,9 @@ func (m *submitMock) exec() cmd_test.MockCmdExec {
 					return []byte(pick(m.after, afterN-1)), nil
 				}
 				m.captures++
+				if m.beforeFn != nil {
+					return []byte(m.beforeFn(m.captures)), nil
+				}
 				return []byte(pick(m.before, m.captures-1)), nil
 			}
 			if cmd.Args[1] == "send-keys" {
@@ -230,7 +317,9 @@ func boxScreen(inBox, footer string) string {
 func TestSubmitPromptClaude(t *testing.T) {
 	fastSubmit(t)
 	pasted := boxScreen("one", "? for shortcuts")
-	emptied := boxScreen("", "esc to interrupt")
+	// The box emptied and the footer does not say the agent is working: the empty
+	// box is the only evidence, so this cannot pass on "esc to interrupt".
+	emptied := boxScreen("", "? for shortcuts")
 
 	t.Run("confirmed: the box no longer holds the text", func(t *testing.T) {
 		m := &submitMock{before: []string{pasted}, after: []string{emptied}}
@@ -265,16 +354,33 @@ func TestSubmitPromptClaude(t *testing.T) {
 	})
 	t.Run("Claude's placeholder for a long paste counts as the text", func(t *testing.T) {
 		placeholder := boxScreen("[Pasted text #1 +12 lines]", "? for shortcuts")
+		// Still there after Enter, and the agent is not working: not submitted.
 		m := &submitMock{before: []string{placeholder}, after: []string{placeholder}}
 		s := newTmuxSession("t", "claude", NewMockPtyFactory(t), m.exec())
-		_, err := s.SubmitPrompt("a\nb")
-		require.Error(t, err)
+		confirmed, err := s.SubmitPrompt("a\nb")
+		require.ErrorContains(t, err, "still holds it")
+		require.False(t, confirmed)
+
+		// Gone after Enter, with no "esc to interrupt": the placeholder was what showed
+		// the text, so its going is the submission.
+		m = &submitMock{before: []string{placeholder}, after: []string{boxScreen("", "? for shortcuts")}}
+		s = newTmuxSession("t", "claude", NewMockPtyFactory(t), m.exec())
+		confirmed, err = s.SubmitPrompt("a\nb")
+		require.NoError(t, err)
+		require.True(t, confirmed)
+	})
+	t.Run("esc to interrupt in the conversation is not the agent working", func(t *testing.T) {
+		quoted := "● the footer says \"esc to interrupt\"\n" + pasted
+		m := &submitMock{before: []string{quoted}, after: []string{quoted}}
+		s := newTmuxSession("t", "claude", NewMockPtyFactory(t), m.exec())
+		_, err := s.SubmitPrompt("one")
+		require.ErrorContains(t, err, "still holds it")
 	})
 	t.Run("Enter waits for the screen to settle after the paste", func(t *testing.T) {
 		// The box keeps changing while Claude takes the paste in; Enter must come after.
 		m := &submitMock{
 			before: []string{boxScreen("o", "x"), boxScreen("on", "x"), boxScreen("one", "x")},
-			after:  []string{boxScreen("", "esc to interrupt")},
+			after:  []string{boxScreen("", "x")},
 		}
 		s := newTmuxSession("t", "claude", NewMockPtyFactory(t), m.exec())
 		confirmed, err := s.SubmitPrompt("one")
@@ -297,6 +403,25 @@ func TestSubmitPromptOtherKinds(t *testing.T) {
 	s = newTmuxSession("t", "my-agent", NewMockPtyFactory(t), m.exec())
 	_, err = s.SubmitPrompt("hi")
 	require.ErrorContains(t, err, "did not change")
+
+	// Round 4, item 7: a screen that never settles makes "it changed" worthless. Enter
+	// is not pressed, and the error says the text may be in the box.
+	m = &submitMock{beforeFn: func(n int) string { return fmt.Sprintf("spinner %d", n) }, after: []string{"output"}}
+	s = newTmuxSession("t", "my-agent", NewMockPtyFactory(t), m.exec())
+	confirmed, err = s.SubmitPrompt("hi")
+	require.ErrorContains(t, err, "did not settle")
+	require.False(t, confirmed)
+	require.False(t, m.entered, "Enter was not pressed")
+	require.Equal(t, []string{"load-buffer -b", "paste-buffer -p"}, m.log)
+
+	// The change must come after Enter: the baseline is a capture taken just before it.
+	// Here the screen changes between the settled capture and that one, and then stays.
+	// (With no settle time the first capture is the settled one.)
+	pasteSettle = 0
+	m = &submitMock{before: []string{"A", "B"}, after: []string{"B"}}
+	s = newTmuxSession("t", "my-agent", NewMockPtyFactory(t), m.exec())
+	_, err = s.SubmitPrompt("hi")
+	require.ErrorContains(t, err, "did not change", "a change before Enter is not a submission")
 
 	_, err = newTmuxSession("t", "x", NewMockPtyFactory(t), screenExec("")).SubmitPrompt(" \n")
 	require.ErrorContains(t, err, "empty")

@@ -57,7 +57,7 @@ func exitCode(err error) int {
 type newOptions struct {
 	title        string
 	program      string // a command or a profile name; empty means the configured default
-	agentKind    string // "", "claude" or "codex": what a launcher program runs
+	agentKind    string // "", or claude, codex, aider, gemini: what a launcher runs
 	branch       string
 	prompt       string
 	promptFile   string
@@ -74,8 +74,6 @@ type newAgent interface {
 	// prompt (see tmux.SubmitPrompt); nil with false is the weaker "the screen changed".
 	SubmitPrompt(prompt string) (confirmed bool, err error)
 	SetAgentKind(kind string)
-	// AgentKind is the kind of agent ("claude", ...), or "" if unknown.
-	AgentKind() string
 	Release() error
 	Summary() newSummary
 }
@@ -141,9 +139,9 @@ func (o newOptions) validate(readFile func(string) ([]byte, error)) (string, err
 		return "", errors.New("--ready-timeout must be a positive number of seconds")
 	}
 	switch o.agentKind {
-	case "", tmux.ProgramClaude, tmux.ProgramCodex:
+	case "", tmux.ProgramClaude, tmux.ProgramCodex, tmux.ProgramAider, tmux.ProgramGemini:
 	default:
-		return "", fmt.Errorf("--agent-kind must be claude or codex, not %q", o.agentKind)
+		return "", fmt.Errorf("--agent-kind must be claude, codex, aider or gemini, not %q", o.agentKind)
 	}
 	prompt := o.prompt
 	if o.promptSet && strings.TrimSpace(prompt) == "" {
@@ -182,13 +180,25 @@ func runNew(o newOptions, path string, d newDeps) (err error) {
 		return &exitError{exitFailed, err}
 	}
 
+	program := d.program(o.program)
+
+	// A prompt of several lines goes in as one paste only to a program that has asked
+	// for bracketed paste. Otherwise each line would be a message of its own. The kind
+	// is known from the program and --agent-kind alone, so this is refused before
+	// anything is made.
+	if prompt != "" && tmux.KindOf(program, o.agentKind) == "" && strings.ContainsAny(strings.TrimRight(prompt, "\r\n"), "\r\n") {
+		return &exitError{exitFailed, fmt.Errorf(
+			"not created: the prompt has several lines and the kind of agent (%q) is not known, "+
+				"so it could arrive as several messages (pass --agent-kind claude, codex, aider or gemini)", program)}
+	}
+
 	// Steps 1 to 3: reserve, create and start, save the real state. Part 2's routine
 	// does all three, and removes what it made and the reservation if one fails.
 	agent, err := d.create(session.CreateOptions{
 		InstanceOptions: session.InstanceOptions{
 			Title:   o.title,
 			Path:    path,
-			Program: d.program(o.program),
+			Program: program,
 			Branch:  o.branch,
 		},
 		Limit: app.GlobalInstanceLimit,
@@ -214,14 +224,6 @@ func runNew(o newOptions, path string, d newDeps) (err error) {
 	}
 	if prompt == "" {
 		return nil
-	}
-
-	// A prompt of several lines goes in as one paste only to a program that has asked
-	// for bracketed paste. Otherwise each line would be a message of its own.
-	if agent.AgentKind() == "" && strings.ContainsAny(strings.TrimRight(prompt, "\r\n"), "\r\n") {
-		return &exitError{exitNotReady, fmt.Errorf(
-			"%s was created, but the prompt has several lines and the kind of agent is not known, "+
-				"so it could arrive as several messages: nothing was sent (pass --agent-kind claude or codex)", o.title)}
 	}
 
 	// Step 4: the dashboard's readiness wait, then one paste and one submission.
@@ -345,7 +347,7 @@ Exit status:
 	f := cmd.Flags()
 	f.StringVar(&o.title, "title", "", "Title of the new agent (required)")
 	f.StringVar(&o.program, "program", "", "Command or profile name to run (default: the configured program)")
-	f.StringVar(&o.agentKind, "agent-kind", "", "What the program runs, if its name does not say (claude or codex), for readiness detection")
+	f.StringVar(&o.agentKind, "agent-kind", "", "What the program runs, if its name does not say (claude, codex, aider or gemini), for readiness detection")
 	f.StringVar(&o.branch, "branch", "", "Existing branch to work on (without it, a new branch is made)")
 	f.StringVar(&o.prompt, "prompt", "", "Prompt to send once the agent is ready")
 	f.StringVar(&o.promptFile, "prompt-file", "", "Read the prompt to send from this file")

@@ -397,10 +397,6 @@ func (t *TmuxSession) SetKind(kind string) {
 	t.kind = kind
 }
 
-// ProgramKind is the kind of agent the session runs ("claude", "aider", "gemini",
-// "codex"), or "" if unknown. See programKind.
-func (t *TmuxSession) ProgramKind() string { return t.programKind() }
-
 func isKnownKind(kind string) bool {
 	switch kind {
 	case ProgramClaude, ProgramAider, ProgramGemini, ProgramCodex:
@@ -409,31 +405,65 @@ func isKnownKind(kind string) bool {
 	return false
 }
 
-// programKind is the kind of program the session runs: the one it was told (SetKind),
-// else the first program word whose base name is a known kind, so `claude --model x`,
-// `/usr/bin/claude`, `env X=1 gemini`, `npx claude` and `caffeinate -i claude` are
-// recognized, and a launcher such as `pool-agent lane` or `my-claude-wrapper` is not.
-// "" is a program of unknown kind.
-func (t *TmuxSession) programKind() string {
-	if t.kind != "" {
-		if isKnownKind(t.kind) {
-			return t.kind
+// wrappers are programs that run the next non-flag word as a program, and so do not
+// hide what it is.
+var wrappers = map[string]bool{"env": true, "npx": true, "caffeinate": true, "nice": true, "exec": true}
+
+func isAssignment(word string) bool {
+	eq := strings.IndexByte(word, '=')
+	return eq > 0 && !strings.ContainsAny(word[:eq], "/\"'")
+}
+
+func isNumber(word string) bool {
+	return word != "" && strings.Trim(word, "0123456789") == ""
+}
+
+// KindOf is the kind of agent a program string runs, or "" if unknown. A kind given
+// explicitly (the launcher's, say) wins if it is a known kind. Otherwise it is read
+// from the executable word alone, after leading NAME=value assignments, and after a
+// wrapper from the list above (env, npx, caffeinate, nice, exec) with its flags: so
+// `claude --model x`, `/usr/bin/claude`, `env X=1 gemini`, `npx claude` and
+// `caffeinate -i claude` are recognized. An argument is never looked at: `llm chat -m
+// claude`, `agent --provider claude` and `cd /work/claude && agent` are unknown, as is
+// a launcher such as `pool-agent lane` or `my-claude-wrapper`. (A flag's value after a
+// wrapper is skipped only if it is a number, as in `nice -n 10 claude`.)
+func KindOf(program, explicit string) string {
+	if explicit != "" {
+		if isKnownKind(explicit) {
+			return explicit
 		}
 		return ""
 	}
-	for _, f := range strings.Fields(t.program) {
-		if f == "env" || strings.HasPrefix(f, "-") {
+	fields := strings.Fields(program)
+	for i := 0; i < len(fields); i++ {
+		word := fields[i]
+		if isAssignment(word) {
 			continue
 		}
-		if eq := strings.IndexByte(f, '='); eq > 0 && !strings.ContainsAny(f[:eq], "/\"'") {
-			continue
-		}
-		if base := filepath.Base(f); isKnownKind(base) {
+		base := filepath.Base(word)
+		if isKnownKind(base) {
 			return base
+		}
+		if !wrappers[base] {
+			return ""
+		}
+		// The wrapper's own flags (and numeric values of them) and assignments, then
+		// the program it runs.
+		for i+1 < len(fields) {
+			next := fields[i+1]
+			if strings.HasPrefix(next, "-") || isAssignment(next) || (isNumber(next) && strings.HasPrefix(fields[i], "-")) {
+				i++
+				continue
+			}
+			break
 		}
 	}
 	return ""
 }
+
+// programKind is the kind of program the session runs (see KindOf), as told by SetKind
+// or read from the program.
+func (t *TmuxSession) programKind() string { return KindOf(t.program, t.kind) }
 
 // cliHasReadyDetection reports whether WaitReady insists on a ready screen. Only
 // Claude's is exact (see claudeReady). The `>` tests of the other kinds are not known
@@ -466,6 +496,27 @@ const (
 	SessionGone
 )
 
+var (
+	yesNoQuestion = regexp.MustCompile(`(?i)\(y(es)?/n(o)?\)|\[y(es)?/n(o)?\]|\(y\)es/\(n\)o|\byes/no\b`)
+	numberedLine  = regexp.MustCompile(`^[\s\x{00A0}]*[❯›>*]?[\s\x{00A0}]*\d+[.)]\s+\S`)
+)
+
+// showsChoicePrompt reports whether a screen (ANSI stripped) asks a yes/no question or
+// lists numbered options: the shape of a start-up dialog (aider's `(Y)es/(N)o`, a
+// trust or login selector) as opposed to an input prompt.
+func showsChoicePrompt(screen string) bool {
+	if yesNoQuestion.MatchString(screen) {
+		return true
+	}
+	numbered := 0
+	for _, line := range strings.Split(screen, "\n") {
+		if numberedLine.MatchString(line) {
+			numbered++
+		}
+	}
+	return numbered >= 2
+}
+
 // notReady is the outcome of a wait that ran out of time: one last look at whether the
 // session is still there, so that a program that ended during the final poll is not
 // reported as one that was merely slow.
@@ -481,6 +532,7 @@ func (t *TmuxSession) WaitReady(timeout time.Duration) ReadyState {
 	if timeout <= 0 {
 		return NotReady
 	}
+	guarded := false
 
 	const (
 		interval     = 200 * time.Millisecond
@@ -488,6 +540,13 @@ func (t *TmuxSession) WaitReady(timeout time.Duration) ReadyState {
 	)
 
 	known := t.cliHasReadyDetection()
+	// aider, gemini and codex have no exact ready screen here, but a settled screen
+	// that asks a question or offers numbered options is a start-up dialog, not an
+	// input box.
+	switch t.programKind() {
+	case ProgramAider, ProgramGemini, ProgramCodex:
+		guarded = true
+	}
 	deadline := time.Now().Add(timeout)
 	var (
 		prevContent string
@@ -505,7 +564,8 @@ func (t *TmuxSession) WaitReady(timeout time.Duration) ReadyState {
 			log.InfoLog.Printf("WaitForCliReady: session %s ended while waiting", t.sanitizedName)
 			return SessionGone
 		}
-		if err != nil || strings.TrimSpace(content) == "" || (known && !t.hasReadyPrompt(content)) {
+		if err != nil || strings.TrimSpace(content) == "" || (known && !t.hasReadyPrompt(content)) ||
+			(guarded && showsChoicePrompt(stripANSI(content))) {
 			// A failed, blank, or prompt-less capture is not a settled input surface.
 			prevContent, stableSince = "", time.Time{}
 		} else if content != prevContent {
@@ -596,13 +656,26 @@ func (t *TmuxSession) SubmitPrompt(text string) (confirmed bool, err error) {
 	// Let the program take the paste in: the screen must stop changing (for at least
 	// pasteSettle, at most pasteSettleMax) before it is taken as the baseline and Enter
 	// is pressed. Claude Code drops an Enter that arrives while it is still drawing.
-	pasted, err := t.settledScreen()
+	pasted, settled, err := t.settledScreen()
 	if err != nil {
 		return false, fmt.Errorf("prompt pasted, but the screen could not be read: %w", err)
 	}
+	claude := t.programKind() == ProgramClaude
+	if !settled && !claude {
+		// A change of the screen is the only evidence there will be, and a screen that
+		// never stops changing makes any change worthless as evidence. Enter is not pressed.
+		return false, fmt.Errorf("prompt pasted, but the screen did not settle within %v, so a submission could not be told from other output; Enter was not pressed", pasteSettleMax)
+	}
+	if !claude {
+		// The change has to come after Enter: the baseline is a capture taken now.
+		fresh, err := t.CapturePaneContent()
+		if err != nil {
+			return false, fmt.Errorf("prompt pasted, but the screen could not be read: %w", err)
+		}
+		pasted = fresh
+	}
 	pastedScreen := stripANSI(pasted)
 	snippet := promptSnippet(text)
-	claude := t.programKind() == ProgramClaude
 	// For Claude, the submission is read from the input box, which needs the pasted
 	// text to have been seen in it first.
 	seenInBox := false
@@ -643,9 +716,10 @@ func (t *TmuxSession) SubmitPrompt(text string) (confirmed bool, err error) {
 	}
 }
 
-// settledScreen waits until the pane has not changed for pasteSettle, and returns it;
-// after pasteSettleMax it returns the latest screen as it is.
-func (t *TmuxSession) settledScreen() (string, error) {
+// settledScreen waits until the pane has not changed for pasteSettle, and returns it
+// with settled true; after pasteSettleMax it returns the latest screen with settled
+// false.
+func (t *TmuxSession) settledScreen() (content string, settled bool, err error) {
 	deadline := time.Now().Add(pasteSettleMax)
 	var (
 		prev  string
@@ -654,13 +728,16 @@ func (t *TmuxSession) settledScreen() (string, error) {
 	for {
 		content, err := t.CapturePaneContent()
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		if since.IsZero() || content != prev {
 			prev, since = content, time.Now()
 		}
-		if time.Since(since) >= pasteSettle || !time.Now().Before(deadline) {
-			return content, nil
+		if time.Since(since) >= pasteSettle {
+			return content, true, nil
+		}
+		if !time.Now().Before(deadline) {
+			return content, false, nil
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

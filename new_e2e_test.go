@@ -222,15 +222,16 @@ done
 		assert.Equal(t, []string{"MSG[first line|second line]"}, w.messages())
 	})
 
-	// Item 6: several lines to a program of unknown kind are refused before sending.
-	t.Run("several lines to an unknown kind are refused", func(t *testing.T) {
+	// Several lines to a program of unknown kind are refused as a bad argument: nothing
+	// is made.
+	t.Run("several lines to an unknown kind are refused before anything is made", func(t *testing.T) {
 		w := newWorld(t, "xterm-256color", true)
 		_, errOut, _, code := w.run("--title", "unk", "--program", w.script(standInAgent),
 			"--prompt", "one\ntwo", "--ready-timeout", "10")
-		assert.Equal(t, 2, code, errOut)
+		assert.Equal(t, 1, code, errOut)
 		assert.Contains(t, errOut, "--agent-kind")
 		assert.Empty(t, w.messages())
-		assert.Contains(t, w.sessions(), "claudesquad_unk", "it was created")
+		assert.Empty(t, w.sessions(), "no session was made")
 	})
 
 	// Item 8: a title that cannot be told apart in a tab-separated line.

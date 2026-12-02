@@ -842,15 +842,6 @@ func (i *Instance) SubmitPrompt(prompt string) (confirmed bool, err error) {
 	return i.tmuxSession.SubmitPrompt(prompt)
 }
 
-// AgentKind is the kind of agent the instance runs ("claude", "aider", "gemini",
-// "codex"), or "" if it is not known.
-func (i *Instance) AgentKind() string {
-	if i.tmuxSession == nil {
-		return ""
-	}
-	return i.tmuxSession.ProgramKind()
-}
-
 // SendPrompt sends a prompt to the tmux session
 func (i *Instance) SendPrompt(prompt string) error {
 	if !i.started {

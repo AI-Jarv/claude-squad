@@ -28,9 +28,8 @@ type fakeAgent struct {
 	kind       string
 	released   int
 	waitPanics bool
-	// unknownKind makes the agent report no kind; unconfirmed makes a send succeed
-	// without the agent showing that it took the text.
-	unknownKind, unconfirmed bool
+	// unconfirmed makes a send succeed without the agent showing that it took the text.
+	unconfirmed bool
 }
 
 func (f *fakeAgent) WaitReady(d time.Duration) tmux.ReadyState {
@@ -43,12 +42,6 @@ func (f *fakeAgent) WaitReady(d time.Duration) tmux.ReadyState {
 func (f *fakeAgent) SubmitPrompt(p string) (bool, error) {
 	f.submitted = append(f.submitted, p)
 	return !f.unconfirmed, f.submitErr
-}
-func (f *fakeAgent) AgentKind() string {
-	if f.unknownKind {
-		return ""
-	}
-	return "claude"
 }
 func (f *fakeAgent) SetAgentKind(k string) { f.kind = k }
 func (f *fakeAgent) Release() error        { f.released++; return nil }
@@ -140,7 +133,7 @@ func TestNewExitCodes(t *testing.T) {
 }
 
 func TestNewUnconfirmedSendIsSaidOnStderr(t *testing.T) {
-	h := &harness{agent: &fakeAgent{state: tmux.Ready, unknownKind: true, unconfirmed: true}}
+	h := &harness{agent: &fakeAgent{state: tmux.Ready, unconfirmed: true}}
 	assert.Equal(t, 0, exitCode(runNew(withPrompt(opts(), "one line"), "/repo", h.deps())))
 	assert.Contains(t, h.errOut.String(), "unconfirmed")
 
@@ -150,22 +143,36 @@ func TestNewUnconfirmedSendIsSaidOnStderr(t *testing.T) {
 }
 
 // Several lines reach a program that has not asked for bracketed paste as several
-// messages: refused before anything is sent, and before the wait.
-func TestNewMultiLinePromptToUnknownKindIsRefused(t *testing.T) {
-	h := &harness{agent: &fakeAgent{state: tmux.Ready, unknownKind: true}}
+// messages. The kind is known from the program and --agent-kind, so this is refused as
+// a bad argument, before anything is created.
+func TestNewMultiLinePromptToUnknownKindIsRefusedBeforeCreation(t *testing.T) {
+	h := &harness{agent: &fakeAgent{state: tmux.Ready}}
 	err := runNew(withPrompt(opts(), "one\ntwo"), "/repo", h.deps())
-	assert.Equal(t, 2, exitCode(err))
+	assert.Equal(t, 1, exitCode(err))
 	assert.Contains(t, err.Error(), "--agent-kind")
-	assert.Contains(t, err.Error(), "nothing was sent")
-	assert.Empty(t, h.agent.submitted)
-	assert.Zero(t, h.agent.waited, "refused before waiting")
-	assert.NotEmpty(t, h.out.String(), "what was created is still printed")
+	assert.Contains(t, err.Error(), "not created")
+	assert.Empty(t, h.got, "nothing is created")
+	assert.Empty(t, h.out.String())
 
-	// A trailing newline alone is not several lines; a known kind takes several.
-	h = &harness{agent: &fakeAgent{state: tmux.Ready, unknownKind: true}}
-	assert.Equal(t, 0, exitCode(runNew(withPrompt(opts(), "one\n"), "/repo", h.deps())))
+	// A trailing newline alone is not several lines.
 	h = &harness{agent: &fakeAgent{state: tmux.Ready}}
-	assert.Equal(t, 0, exitCode(runNew(withPrompt(opts(), "one\ntwo"), "/repo", h.deps())))
+	assert.Equal(t, 0, exitCode(runNew(withPrompt(opts(), "one\n"), "/repo", h.deps())))
+
+	// A kind given with --agent-kind, or read from the program, takes several lines.
+	for _, kind := range []string{"claude", "codex", "aider", "gemini"} {
+		h = &harness{agent: &fakeAgent{state: tmux.Ready}}
+		o := withPrompt(opts(), "one\ntwo")
+		o.agentKind = kind
+		assert.Equal(t, 0, exitCode(runNew(o, "/repo", h.deps())), kind)
+	}
+	h = &harness{agent: &fakeAgent{state: tmux.Ready}}
+	d := h.deps()
+	d.program = func(string) string { return "caffeinate -i claude" }
+	assert.Equal(t, 0, exitCode(runNew(withPrompt(opts(), "one\ntwo"), "/repo", d)))
+
+	// Without a prompt the kind does not matter.
+	h = &harness{agent: &fakeAgent{}}
+	assert.Equal(t, 0, exitCode(runNew(opts(), "/repo", h.deps())))
 }
 
 // A write error on standard output after creation is a warning, not exit 1.
@@ -244,7 +251,7 @@ func TestNewArgumentHandling(t *testing.T) {
 		"blank prompt":     {title: "a", prompt: " \n", promptSet: true, readyTimeout: 30},
 		"given empty":      {title: "a", prompt: "", promptSet: true, readyTimeout: 30},
 		"empty file name":  {title: "a", promptFile: "", promptFileSet: true, readyTimeout: 30},
-		"unknown kind":     {title: "a", agentKind: "gemini", readyTimeout: 30},
+		"unknown kind":     {title: "a", agentKind: "opus", readyTimeout: 30},
 		"kind with prompt": {title: "a", agentKind: "x", prompt: "p", promptSet: true, readyTimeout: 30},
 	}
 	for name, o := range bad {
@@ -258,7 +265,7 @@ func TestNewArgumentHandling(t *testing.T) {
 
 	t.Run("prompt file is sent whole", func(t *testing.T) {
 		h := &harness{agent: &fakeAgent{state: tmux.Ready}}
-		o := newOptions{title: "lane", promptFile: file, promptFileSet: true, readyTimeout: 30}
+		o := newOptions{title: "lane", promptFile: file, promptFileSet: true, readyTimeout: 30, agentKind: "claude"}
 		require.NoError(t, runNew(o, "/repo", h.deps()))
 		assert.Equal(t, []string{"from file\nline two"}, h.agent.submitted)
 	})
