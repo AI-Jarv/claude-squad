@@ -139,8 +139,10 @@ var (
 		Use:   "recover",
 		Short: "Recover instances with dead tmux sessions",
 		Long: `Recover instances whose tmux sessions died (e.g. after a system restart)
-but whose git worktrees are still intact. For Claude programs, sessions are
-restarted with --resume to pick up the previous conversation.`,
+but whose git worktrees are still intact. Claude programs are restarted with
+--continue to pick up their previous conversation. Instances that cannot be
+recovered stay in the list unchanged, and the command exits non-zero.`,
+		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			log.Initialize(false)
 			defer log.Close()
@@ -209,39 +211,29 @@ restarted with --resume to pick up the previous conversation.`,
 			// Recover all instances
 			fmt.Printf("\nRecovering %d instance(s)...\n", len(recoverable))
 
-			// First, load all instances that are still alive (including paused)
-			var allInstances []*session.Instance
-			for _, data := range instancesData {
-				isRecoverable := false
-				for _, r := range recoverable {
-					if r.Title == data.Title {
-						isRecoverable = true
-						break
-					}
+			// Only the recovered entries are rewritten. Everything else in the list stays
+			// exactly as stored: an instance that fails to recover is left for another
+			// attempt, and no other instance is loaded, so nothing else is attached to.
+			var recovered []session.InstanceData
+			failed := 0
+			for _, data := range recoverable {
+				instance, err := session.RecoverInstance(data)
+				if err != nil {
+					fmt.Printf("  ✗ Failed to recover %s: %v\n", data.Title, err)
+					failed++
+					continue
 				}
-
-				if isRecoverable {
-					instance, err := session.RecoverInstance(data)
-					if err != nil {
-						fmt.Printf("  ✗ Failed to recover %s: %v\n", data.Title, err)
-						continue
-					}
-					allInstances = append(allInstances, instance)
-					fmt.Printf("  ✓ Recovered %s\n", data.Title)
-				} else {
-					// For alive/paused instances, load normally but handle errors gracefully
-					instance, err := session.FromInstanceData(data)
-					if err != nil {
-						fmt.Printf("  ⚠ Skipping %s (load error: %v)\n", data.Title, err)
-						continue
-					}
-					allInstances = append(allInstances, instance)
-				}
+				recovered = append(recovered, instance.ToInstanceData())
+				fmt.Printf("  ✓ Recovered %s\n", data.Title)
 			}
 
-			// Save updated state
-			if err := storage.SaveInstances(allInstances); err != nil {
-				return fmt.Errorf("failed to save instances: %w", err)
+			if len(recovered) > 0 {
+				if err := storage.ReplaceInstancesData(recovered); err != nil {
+					return fmt.Errorf("failed to save instances: %w", err)
+				}
+			}
+			if failed > 0 {
+				return fmt.Errorf("%d instance(s) could not be recovered; they are unchanged in the list", failed)
 			}
 
 			fmt.Println("\nRecovery complete. Run 'cs' to manage your instances.")
@@ -286,5 +278,7 @@ func main() {
 
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Println(err)
+		// Exit non-zero so a script (a lane supervisor) can tell a failed command from a good one.
+		os.Exit(1)
 	}
 }

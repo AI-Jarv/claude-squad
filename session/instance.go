@@ -160,6 +160,7 @@ func RecoverInstance(data InstanceData) (*Instance, error) {
 		CreatedAt: data.CreatedAt,
 		UpdatedAt: data.UpdatedAt,
 		Program:   data.Program,
+		AutoYes:   data.AutoYes,
 		gitWorktree: git.NewGitWorktreeFromStorage(
 			data.Worktree.RepoPath,
 			data.Worktree.WorktreePath,
@@ -175,16 +176,13 @@ func RecoverInstance(data InstanceData) (*Instance, error) {
 		},
 	}
 
-	// For Claude, append --resume to pick up the previous conversation
-	program := data.Program
-	if strings.HasSuffix(program, tmux.ProgramClaude) && !strings.Contains(program, "--resume") {
-		program = program + " --resume"
-	}
-	instance.tmuxSession = tmux.NewTmuxSession(instance.Title, program)
+	instance.tmuxSession = tmux.NewTmuxSession(instance.Title, data.Program)
 
-	// Start a new tmux session in the existing worktree directory
+	// Start a new tmux session in the existing worktree directory. StartContinue asks a
+	// program with a known continue flag (claude) to pick up its most recent conversation
+	// there, and falls back to a fresh start; the stored program is left as it was.
 	worktreePath := data.Worktree.WorktreePath
-	if err := instance.tmuxSession.Start(worktreePath); err != nil {
+	if err := instance.tmuxSession.StartContinue(worktreePath); err != nil {
 		return nil, fmt.Errorf("failed to start tmux session: %w", err)
 	}
 

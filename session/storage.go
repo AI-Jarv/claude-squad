@@ -126,6 +126,49 @@ func (s *Storage) SyncInstances(instances []*Instance) error {
 	return s.state.SaveInstances(jsonData)
 }
 
+// ReplaceInstancesData writes each updated entry over the stored entry of the same
+// title and leaves every other stored entry exactly as it is on disk, in its
+// existing order. An updated entry whose title is not stored is appended.
+//
+// It exists for one-shot commands (recover) that change a few instances and must
+// not drop the rest: an instance that failed to recover, one that could not be
+// loaded, or one another writer added while the command ran. Like SyncInstances it
+// re-reads through config.LoadState(), the state FILE, not this process's
+// in-memory copy.
+func (s *Storage) ReplaceInstancesData(updated []InstanceData) error {
+	var stored []InstanceData
+	if raw := config.LoadState().GetInstances(); len(raw) > 0 {
+		if err := json.Unmarshal(raw, &stored); err != nil {
+			return fmt.Errorf("failed to unmarshal stored instances: %w", err)
+		}
+	}
+
+	byTitle := make(map[string]InstanceData, len(updated))
+	for _, d := range updated {
+		byTitle[d.Title] = d
+	}
+
+	data := make([]InstanceData, 0, len(stored)+len(updated))
+	for _, d := range stored {
+		if u, ok := byTitle[d.Title]; ok {
+			d = u
+			delete(byTitle, d.Title)
+		}
+		data = append(data, d)
+	}
+	for _, d := range updated {
+		if _, ok := byTitle[d.Title]; ok {
+			data = append(data, d)
+		}
+	}
+
+	jsonData, err := json.Marshal(data)
+	if err != nil {
+		return fmt.Errorf("failed to marshal instances: %w", err)
+	}
+	return s.state.SaveInstances(jsonData)
+}
+
 // LoadInstancesRaw loads instance data without starting them.
 // This is useful for inspecting instances before attempting to restore tmux sessions.
 func (s *Storage) LoadInstancesRaw() ([]InstanceData, error) {
