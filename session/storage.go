@@ -23,6 +23,10 @@ type InstanceData struct {
 	UpdatedAt time.Time `json:"updated_at"`
 	AutoYes   bool      `json:"auto_yes"`
 
+	// Creating marks a reservation: the entry StartNewInstance stores before it
+	// creates anything, and replaces with the real state when it has finished.
+	Creating bool `json:"creating,omitempty"`
+
 	Program   string          `json:"program"`
 	Worktree  GitWorktreeData `json:"worktree"`
 	DiffStats DiffStatsData   `json:"diff_stats"`
@@ -56,6 +60,9 @@ var (
 	// instance from the one the caller holds: the caller's was deleted and another
 	// was created under the same title.
 	ErrInstanceReplaced = errors.New("the stored instance with that name is a different instance")
+	// ErrInstanceCreating means the stored entry is still a reservation: its creator
+	// has not finished, or stopped part-way. Such an entry can be killed, not resumed.
+	ErrInstanceCreating = errors.New("the instance is still being created (if its creator has stopped, kill it)")
 )
 
 // sameInstance reports whether two entries describe the same instance. A title can
@@ -101,6 +108,9 @@ func mergeRow(base *InstanceData, mine, theirs InstanceData) InstanceData {
 	}
 	if mine.AutoYes != base.AutoYes {
 		out.AutoYes, changed = mine.AutoYes, changed || mine.AutoYes != theirs.AutoYes
+	}
+	if mine.Creating != base.Creating {
+		out.Creating, changed = mine.Creating, changed || mine.Creating != theirs.Creating
 	}
 	if mine.Program != base.Program {
 		out.Program, changed = mine.Program, changed || mine.Program != theirs.Program
@@ -360,6 +370,52 @@ func (s *Storage) UpdateInstancesData(updated []InstanceData) (gone, replaced []
 	}
 	s.setBase(written...)
 	return gone, replaced, nil
+}
+
+// errNotWritten ends a mutate that only reads.
+var errNotWritten = errors.New("nothing to write")
+
+// Refresh brings up to date an instance this process loaded while another process
+// was still creating it. What was loaded then is the reservation: paused, and with a
+// worktree that says its branch is not the instance's to delete. Nothing else would
+// ever correct that copy, since a save writes only what this process changed. Call it
+// before acting on such an instance; for any other instance it does nothing.
+//
+// If the creator has finished, the instance takes the stored state (and attaches to
+// its tmux session if it is running) and Refresh returns nil. It returns
+// ErrInstanceCreating if the entry is still a reservation, ErrInstanceReplaced if
+// the title now belongs to a different instance, and an error if it is gone.
+func (s *Storage) Refresh(instance *Instance) error {
+	if !instance.creating {
+		return nil
+	}
+	held := instance.ToInstanceData()
+	var row *InstanceData
+	err := s.mutate(func(stored []InstanceData) ([]InstanceData, error) {
+		for i := range stored {
+			if stored[i].Title == held.Title {
+				row = &stored[i]
+			}
+		}
+		return nil, errNotWritten
+	})
+	if !errors.Is(err, errNotWritten) {
+		return err
+	}
+	switch {
+	case row == nil:
+		return fmt.Errorf("instance not found: %s", held.Title)
+	case !sameInstance(*row, held):
+		return fmt.Errorf("%w: %s", ErrInstanceReplaced, held.Title)
+	case row.Creating:
+		return fmt.Errorf("%w: %s", ErrInstanceCreating, held.Title)
+	}
+	if err := instance.adopt(*row); err != nil {
+		return err
+	}
+	row.Status = instance.Status
+	s.setBase(*row)
+	return nil
 }
 
 // LoadInstancesRaw loads instance data without starting them.

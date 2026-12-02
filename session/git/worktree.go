@@ -3,6 +3,7 @@ package git
 import (
 	"claude-squad/config"
 	"claude-squad/log"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"time"
@@ -32,7 +33,15 @@ type GitWorktree struct {
 	// isExistingBranch is true if the branch existed before the session was created.
 	// When true, the branch will not be deleted on cleanup.
 	isExistingBranch bool
+	// madeWorktree and madeBranch record what Setup has made in this process, as each
+	// is made, so Undo removes exactly that. They are not stored.
+	madeWorktree bool
+	madeBranch   bool
 }
+
+// ErrBranchExists means a new instance's branch name is already a branch. The
+// instance did not create that branch and must not adopt, and later delete, it.
+var ErrBranchExists = errors.New("branch already exists")
 
 func NewGitWorktreeFromStorage(repoPath string, worktreePath string, sessionName string, branchName string, baseCommitSHA string, isExistingBranch bool) *GitWorktree {
 	return &GitWorktree{

@@ -85,7 +85,7 @@ func TestStartTmuxSession(t *testing.T) {
 	require.Equal(t, 2, len(ptyFactory.cmds))
 	require.Equal(t, fmt.Sprintf("tmux new-session -d -s claudesquad_test-session -c %s claude", workdir),
 		cmd2.ToString(ptyFactory.cmds[0]))
-	require.Equal(t, "tmux attach-session -t claudesquad_test-session",
+	require.Equal(t, "tmux attach-session -t =claudesquad_test-session",
 		cmd2.ToString(ptyFactory.cmds[1]))
 
 	require.Equal(t, 2, len(ptyFactory.files))
@@ -384,4 +384,118 @@ func TestStartContinueTmuxSession(t *testing.T) {
 	require.Equal(t,
 		fmt.Sprintf("tmux new-session -d -s claudesquad_test-session -c %s claude --continue || claude", workdir),
 		cmd2.ToString(ptyFactory.cmds[0]))
+}
+
+// recordingExec returns an executor that logs every tmux command it is asked to run.
+func recordingExec(log *[]string, sessionExists func() bool) cmd_test.MockCmdExec {
+	return cmd_test.MockCmdExec{
+		RunFunc: func(cmd *exec.Cmd) error {
+			*log = append(*log, cmd2.ToString(cmd))
+			if strings.Contains(cmd.String(), "has-session") && !sessionExists() {
+				return fmt.Errorf("can't find session")
+			}
+			return nil
+		},
+		OutputFunc: func(cmd *exec.Cmd) ([]byte, error) {
+			*log = append(*log, cmd2.ToString(cmd))
+			return []byte("output"), nil
+		},
+	}
+}
+
+// A plain session name is matched by prefix: aimed at "claudesquad_a" when that
+// session is gone, it lands on "claudesquad_ab". Every command names its session
+// exactly.
+func TestTmuxCommandsUseExactTargets(t *testing.T) {
+	var log []string
+	ptyFactory := NewMockPtyFactory(t)
+	polls := 0
+	session := newTmuxSession("a", "claude", ptyFactory, recordingExec(&log, func() bool {
+		polls++
+		return polls > 1 // absent before new-session, present after
+	}))
+
+	require.NoError(t, session.Start(t.TempDir()))
+	_, err := session.CapturePaneContent()
+	require.NoError(t, err)
+	_, err = session.CapturePaneContentWithOptions("-", "-")
+	require.NoError(t, err)
+	require.NoError(t, session.Close())
+
+	require.Equal(t, "tmux attach-session -t =claudesquad_a", cmd2.ToString(ptyFactory.cmds[1]))
+	require.Contains(t, log, "tmux has-session -t=claudesquad_a")
+	require.Contains(t, log, "tmux set-option -t =claudesquad_a: history-limit 10000")
+	require.Contains(t, log, "tmux set-option -t =claudesquad_a: mouse on")
+	require.Contains(t, log, "tmux capture-pane -p -e -J -t =claudesquad_a:")
+	require.Contains(t, log, "tmux capture-pane -p -e -J -S - -E - -t =claudesquad_a:")
+	require.Contains(t, log, "tmux kill-session -t =claudesquad_a")
+	for _, c := range log {
+		require.NotContains(t, c, "-t claudesquad_a", "a plain target is a prefix match")
+	}
+}
+
+// tmux turns ":" in a session name into "_", and reads it in a target as the end of
+// the session name. The name used for targets must be the name tmux gave the session.
+func TestSessionNameHasNoColon(t *testing.T) {
+	session := NewTmuxSession("a:b", "program")
+	require.Equal(t, TmuxPrefix+"a_b", session.sanitizedName)
+	require.Equal(t, SessionName("a:b"), session.sanitizedName)
+}
+
+// losingPtyFactory runs a command that exits non-zero in place of `tmux new-session`,
+// which is what tmux does when the session name is already taken.
+type losingPtyFactory struct {
+	*MockPtyFactory
+}
+
+func (pt *losingPtyFactory) Start(cmd *exec.Cmd) (*os.File, error) {
+	if strings.Contains(cmd.String(), "new-session") {
+		falsePath, err := exec.LookPath("false")
+		if err != nil {
+			return nil, err
+		}
+		cmd.Path, cmd.Args, cmd.Err = falsePath, []string{"false"}, nil
+		if err := cmd.Start(); err != nil {
+			return nil, err
+		}
+	}
+	return pt.MockPtyFactory.Start(cmd)
+}
+
+// A creator that loses the race for a name must not configure, attach to or kill the
+// winner's session, even though a session of that name now exists.
+func TestStartThatLosesTheNameTouchesNoSession(t *testing.T) {
+	var log []string
+	ptyFactory := &losingPtyFactory{NewMockPtyFactory(t)}
+	polls := 0
+	session := newTmuxSession("raced", "claude", ptyFactory, recordingExec(&log, func() bool {
+		polls++
+		return polls > 1 // absent at the check, then the winner's session appears
+	}))
+
+	err := session.Start(t.TempDir())
+	require.Error(t, err)
+	require.False(t, session.Created())
+	require.Len(t, ptyFactory.cmds, 1, "must not attach")
+	for _, c := range log {
+		require.NotContains(t, c, "kill-session")
+		require.NotContains(t, c, "set-option")
+	}
+}
+
+// Release is for a caller that exits and leaves the agent running: it closes the
+// attached pty and issues no tmux command at all, kill-session least of all.
+func TestReleaseClosesThePtyAndKeepsTheSession(t *testing.T) {
+	var log []string
+	ptyFactory := NewMockPtyFactory(t)
+	session := newTmuxSession("kept", "claude", ptyFactory, recordingExec(&log, func() bool { return true }))
+	require.NoError(t, session.Restore())
+	log = nil
+
+	require.NoError(t, session.Release())
+	require.NoError(t, session.Release())
+
+	require.Empty(t, log, "Release must not run any tmux command")
+	_, err := ptyFactory.files[0].Stat()
+	require.Error(t, err, "the attached pty must be closed")
 }

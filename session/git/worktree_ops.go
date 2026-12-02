@@ -11,6 +11,18 @@ import (
 
 // Setup creates a new worktree for the session
 func (g *GitWorktree) Setup() error {
+	return g.setup(false)
+}
+
+// SetupNew is Setup for an instance that is being created. A new instance's branch
+// must not exist yet: Setup would reuse a branch of that name, and Cleanup would
+// later delete it as if the instance had made it. SetupNew fails with ErrBranchExists
+// instead, unless the worktree was made for that branch (NewGitWorktreeFromBranch).
+func (g *GitWorktree) SetupNew() error {
+	return g.setup(true)
+}
+
+func (g *GitWorktree) setup(isNew bool) error {
 	// Ensure worktrees directory exists early (can be done in parallel with branch check)
 	worktreesDir, err := getWorktreeDirectory()
 	if err != nil {
@@ -30,6 +42,10 @@ func (g *GitWorktree) Setup() error {
 	// Check if branch exists using git CLI (much faster than go-git PlainOpen)
 	_, err = g.runGitCommand(g.repoPath, "show-ref", "--verify", fmt.Sprintf("refs/heads/%s", g.branchName))
 	if err == nil {
+		if isNew {
+			return fmt.Errorf("%w: %s (if no instance uses it, remove it with `git branch -D %s`)",
+				ErrBranchExists, g.branchName, g.branchName)
+		}
 		return g.setupFromExistingBranch()
 	}
 	return g.setupNewWorktree()
@@ -56,6 +72,7 @@ func (g *GitWorktree) setupFromExistingBranch() error {
 		if _, err := g.runGitCommand(g.repoPath, "worktree", "add", "-b", g.branchName, g.worktreePath, fmt.Sprintf("origin/%s", g.branchName)); err != nil {
 			return fmt.Errorf("failed to create worktree from remote branch %s: %w", g.branchName, err)
 		}
+		g.madeWorktree = true
 		return g.recordBaseCommit()
 	}
 
@@ -63,6 +80,7 @@ func (g *GitWorktree) setupFromExistingBranch() error {
 	if _, err := g.runGitCommand(g.repoPath, "worktree", "add", g.worktreePath, g.branchName); err != nil {
 		return fmt.Errorf("failed to create worktree from branch %s: %w", g.branchName, err)
 	}
+	g.madeWorktree = true
 
 	return g.recordBaseCommit()
 }
@@ -92,9 +110,6 @@ func (g *GitWorktree) setupNewWorktree() error {
 	// If the directory is still there (orphaned, not registered with git), drop it so `git worktree add` won't fail.
 	_ = os.RemoveAll(g.worktreePath)
 
-	// Clean up any existing branch using git CLI (much faster than go-git PlainOpen)
-	_, _ = g.runGitCommand(g.repoPath, "branch", "-D", g.branchName) // Ignore error if branch doesn't exist
-
 	output, err := g.runGitCommand(g.repoPath, "rev-parse", "HEAD")
 	if err != nil {
 		if strings.Contains(err.Error(), "fatal: ambiguous argument 'HEAD'") ||
@@ -111,11 +126,54 @@ func (g *GitWorktree) setupNewWorktree() error {
 	// Otherwise, we'll inherit uncommitted changes from the previous worktree.
 	// This way, we can start the worktree with a clean slate.
 	// TODO: we might want to give an option to use main/master instead of the current branch.
-	if _, err := g.runGitCommand(g.repoPath, "worktree", "add", "-b", g.branchName, g.worktreePath, headCommit); err != nil {
+	//
+	// The branch is made first and on its own. `git branch` fails if the name is
+	// already a branch, so one that appeared since Setup looked is neither deleted
+	// nor adopted, and what was made is known step by step.
+	if _, err := g.runGitCommand(g.repoPath, "branch", g.branchName, headCommit); err != nil {
+		return fmt.Errorf("failed to create branch %s: %w", g.branchName, err)
+	}
+	g.madeBranch = true
+	if _, err := g.runGitCommand(g.repoPath, "worktree", "add", g.worktreePath, g.branchName); err != nil {
 		return fmt.Errorf("failed to create worktree from commit %s: %w", headCommit, err)
 	}
+	g.madeWorktree = true
 
 	return nil
+}
+
+// Undo removes what Setup made in this process, and nothing else: the worktree if
+// Setup added it, and the branch only if Setup created it as a new branch. A branch
+// the instance was asked to use is never deleted, even when Setup made the local
+// copy of it from the remote. The error names whatever could not be removed.
+func (g *GitWorktree) Undo() error {
+	var errs []error
+	if g.madeWorktree {
+		_, err := g.runGitCommand(g.repoPath, "worktree", "remove", "-f", g.worktreePath)
+		if err != nil {
+			// Another writer may have removed it already. Then nothing is left but,
+			// at most, git's record of it.
+			if _, statErr := os.Stat(g.worktreePath); os.IsNotExist(statErr) {
+				err = g.Prune()
+			}
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("worktree %s: %w", g.worktreePath, err))
+		} else {
+			g.madeWorktree = false
+		}
+	}
+	// git refuses to delete a branch a worktree still has checked out.
+	if g.madeBranch && !g.madeWorktree {
+		if _, err := g.runGitCommand(g.repoPath, "branch", "-D", g.branchName); err != nil && !strings.Contains(err.Error(), "not found") {
+			errs = append(errs, fmt.Errorf("branch %s: %w", g.branchName, err))
+		} else {
+			g.madeBranch = false
+		}
+	} else if g.madeBranch {
+		errs = append(errs, fmt.Errorf("branch %s: its worktree is still there", g.branchName))
+	}
+	return g.combineErrors(errs)
 }
 
 // Cleanup removes the worktree and associated branch

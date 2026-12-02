@@ -62,6 +62,10 @@ type Instance struct {
 	// The below fields are initialized upon calling Start().
 
 	started bool
+	// creating is true for an instance this process loaded while another process was
+	// still creating it: what it holds is the reservation, not the instance's real
+	// state (see StartNewInstance and Storage.Refresh).
+	creating bool
 	// tmuxSession is the tmux session for the instance.
 	tmuxSession *tmux.TmuxSession
 	// gitWorktree is the git worktree for the instance.
@@ -81,6 +85,7 @@ func (i *Instance) ToInstanceData() InstanceData {
 		UpdatedAt: time.Now(),
 		Program:   i.Program,
 		AutoYes:   i.AutoYes,
+		Creating:  i.creating,
 	}
 
 	// Only include worktree data if gitWorktree is initialized
@@ -136,6 +141,7 @@ func FromInstanceData(data InstanceData) (*Instance, error) {
 
 	if instance.Paused() {
 		instance.started = true
+		instance.creating = data.Creating
 		instance.tmuxSession = tmux.NewTmuxSession(instance.Title, instance.Program)
 	} else {
 		if err := instance.Start(false); err != nil {
@@ -277,21 +283,10 @@ func (i *Instance) Start(firstTimeSetup bool) error {
 	}
 	i.tmuxSession = tmuxSession
 
-	if firstTimeSetup {
-		if i.selectedBranch != "" {
-			gitWorktree, err := git.NewGitWorktreeFromBranch(i.Path, i.selectedBranch, i.Title)
-			if err != nil {
-				return fmt.Errorf("failed to create git worktree from branch: %w", err)
-			}
-			i.gitWorktree = gitWorktree
-			i.Branch = i.selectedBranch
-		} else {
-			gitWorktree, branchName, err := git.NewGitWorktree(i.Path, i.Title)
-			if err != nil {
-				return fmt.Errorf("failed to create git worktree: %w", err)
-			}
-			i.gitWorktree = gitWorktree
-			i.Branch = branchName
+	// StartNewInstance has already planned the worktree, to reserve it in the list.
+	if firstTimeSetup && i.gitWorktree == nil {
+		if err := i.planWorktree(); err != nil {
+			return err
 		}
 	}
 
@@ -324,17 +319,21 @@ func (i *Instance) Start(firstTimeSetup bool) error {
 			return setupErr
 		}
 	} else {
-		// Setup git worktree first
-		if err := i.gitWorktree.Setup(); err != nil {
+		// Setup git worktree first. A failure here or below undoes what this start
+		// made, and only that: the deferred Kill does nothing for an instance that is
+		// not started, and Cleanup would delete a branch this instance did not create.
+		if err := i.gitWorktree.SetupNew(); err != nil {
+			if cleanupErr := i.undoCreate(true); cleanupErr != nil {
+				err = fmt.Errorf("%w (%v)", err, cleanupErr)
+			}
 			setupErr = fmt.Errorf("failed to setup git worktree: %w", err)
 			return setupErr
 		}
 
 		// Create new session
 		if err := i.tmuxSession.Start(i.gitWorktree.GetWorktreePath()); err != nil {
-			// Cleanup git worktree if tmux session creation fails
-			if cleanupErr := i.gitWorktree.Cleanup(); cleanupErr != nil {
-				err = fmt.Errorf("%v (cleanup error: %v)", err, cleanupErr)
+			if cleanupErr := i.undoCreate(true); cleanupErr != nil {
+				err = fmt.Errorf("%w (%v)", err, cleanupErr)
 			}
 			setupErr = fmt.Errorf("failed to start new session: %w", err)
 			return setupErr
@@ -344,6 +343,97 @@ func (i *Instance) Start(firstTimeSetup bool) error {
 	i.SetStatus(Running)
 
 	return nil
+}
+
+// planWorktree decides the branch and worktree path of a new instance. It creates
+// nothing.
+func (i *Instance) planWorktree() error {
+	if i.selectedBranch != "" {
+		gitWorktree, err := git.NewGitWorktreeFromBranch(i.Path, i.selectedBranch, i.Title)
+		if err != nil {
+			return fmt.Errorf("failed to create git worktree from branch: %w", err)
+		}
+		i.gitWorktree = gitWorktree
+		i.Branch = i.selectedBranch
+	} else {
+		gitWorktree, branchName, err := git.NewGitWorktree(i.Path, i.Title)
+		if err != nil {
+			return fmt.Errorf("failed to create git worktree: %w", err)
+		}
+		i.gitWorktree = gitWorktree
+		i.Branch = branchName
+	}
+	return nil
+}
+
+// undoCreate removes what a first Start made in this process and nothing else: the
+// tmux session if this process created it, the worktree if it added it, and the
+// branch only if it created it. The error lists whatever could not be removed.
+//
+// With killSession false the session is not killed, only let go of: for when the
+// session of that name may no longer be this instance's.
+func (i *Instance) undoCreate(killSession bool) error {
+	var left []string
+	if !killSession {
+		_ = i.Release()
+	} else if i.tmuxSession != nil && i.tmuxSession.Created() {
+		// A session that is already gone (its program exited, or another writer
+		// killed it) cannot be killed, and is not left behind.
+		if err := i.tmuxSession.Close(); err != nil && i.tmuxSession.DoesSessionExist() {
+			left = append(left, fmt.Sprintf("tmux session %s: %v", tmux.SessionName(i.Title), err))
+		}
+	}
+	if i.gitWorktree != nil {
+		if err := i.gitWorktree.Undo(); err != nil {
+			left = append(left, err.Error())
+		}
+	}
+	if len(left) > 0 {
+		return fmt.Errorf("left behind: %s", strings.Join(left, "; "))
+	}
+	return nil
+}
+
+// Creating reports whether this process loaded the instance while another process was
+// still creating it, and has not since read its real state (Storage.Refresh).
+func (i *Instance) Creating() bool {
+	return i.creating
+}
+
+// adopt replaces the reservation this process loaded with the entry the creator
+// stored when it finished, as loading the list would have done.
+func (i *Instance) adopt(data InstanceData) error {
+	i.creating = false
+	i.Branch = data.Branch
+	i.gitWorktree = git.NewGitWorktreeFromStorage(
+		data.Worktree.RepoPath,
+		data.Worktree.WorktreePath,
+		data.Worktree.SessionName,
+		data.Worktree.BranchName,
+		data.Worktree.BaseCommitSHA,
+		data.Worktree.IsExistingBranch,
+	)
+	if data.Status == Paused {
+		return nil
+	}
+	i.Status = data.Status
+	i.started = false
+	if err := i.Start(false); err != nil {
+		i.started = true
+		i.Status = Paused
+		return err
+	}
+	return nil
+}
+
+// Release closes this process's connection to the instance's tmux session and leaves
+// the session, and the agent in it, running. It is for a caller that is not the
+// dashboard: one that creates an instance, perhaps sends it a prompt, and exits.
+func (i *Instance) Release() error {
+	if i.tmuxSession == nil {
+		return nil
+	}
+	return i.tmuxSession.Release()
 }
 
 // Kill terminates the instance and cleans up all resources
@@ -586,6 +676,9 @@ func (i *Instance) Resume() error {
 	}
 	if i.Status != Paused {
 		return fmt.Errorf("can only resume paused instances")
+	}
+	if i.creating {
+		return fmt.Errorf("%w: %s", ErrInstanceCreating, i.Title)
 	}
 
 	// Check if branch is checked out

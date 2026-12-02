@@ -46,6 +46,9 @@ type TmuxSession struct {
 	ptmx *os.File
 	// monitor monitors the tmux pane content and sends signals to the UI when it's status changes
 	monitor *statusMonitor
+	// created is true while a session this process made with new-session has not been
+	// killed by it. A failed creation undoes only such a session.
+	created bool
 
 	// Initialized by Attach
 	// Deinitilaized by Detach
@@ -93,7 +96,7 @@ func NewTmuxSessionWithDeps(name string, program string, ptyFactory PtyFactory, 
 
 func newTmuxSession(name string, program string, ptyFactory PtyFactory, cmdExec cmd.Executor) *TmuxSession {
 	return &TmuxSession{
-		sanitizedName: toClaudeSquadTmuxName(name),
+		sanitizedName: SessionName(name),
 		program:       program,
 		ptyFactory:    ptyFactory,
 		cmdExec:       cmdExec,
@@ -140,6 +143,20 @@ func programWord(program string) string {
 	return ""
 }
 
+// exactTarget names the session as a tmux target that matches this session only. A
+// plain name also matches any session it is a prefix of, so a command aimed at a
+// session that is gone would land on a neighbour. Commands that take a pane target
+// (capture-pane, set-option) need the trailing colon as well, exactTarget() + ":":
+// without it tmux reads the whole string, "=" included, as a pane name.
+func (t *TmuxSession) exactTarget() string {
+	return "=" + t.sanitizedName
+}
+
+// Created reports whether this process made the session and has not killed it.
+func (t *TmuxSession) Created() bool {
+	return t.created
+}
+
 func (t *TmuxSession) start(workDir string, command string) error {
 	// Check if the session already exists
 	if t.DoesSessionExist() {
@@ -151,14 +168,18 @@ func (t *TmuxSession) start(workDir string, command string) error {
 
 	ptmx, err := t.ptyFactory.Start(cmd)
 	if err != nil {
-		// Cleanup any partially created session if any exists.
-		if t.DoesSessionExist() {
-			cleanupCmd := exec.Command("tmux", "kill-session", "-t", t.sanitizedName)
-			if cleanupErr := t.cmdExec.Run(cleanupCmd); cleanupErr != nil {
-				err = fmt.Errorf("%v (cleanup error: %v)", err, cleanupErr)
-			}
-		}
+		// tmux never ran, so a session of this name is not ours: it is not killed.
 		return fmt.Errorf("error starting tmux session: %w", err)
+	}
+	// new-session exits non-zero when it made no session, as when another creator
+	// took the name after the check above. Stop here: the session of this name is
+	// then not ours to configure, attach to or kill. (A test factory does not start
+	// the command, and there is nothing to wait for.)
+	if cmd.Process != nil {
+		if waitErr := cmd.Wait(); waitErr != nil {
+			ptmx.Close()
+			return fmt.Errorf("error starting tmux session %s: %w", t.sanitizedName, waitErr)
+		}
 	}
 
 	// Poll for session existence with exponential backoff
@@ -180,15 +201,16 @@ func (t *TmuxSession) start(workDir string, command string) error {
 		}
 	}
 	ptmx.Close()
+	t.created = true
 
 	// Set history limit to enable scrollback (default is 2000, we'll use 10000 for more history)
-	historyCmd := exec.Command("tmux", "set-option", "-t", t.sanitizedName, "history-limit", "10000")
+	historyCmd := exec.Command("tmux", "set-option", "-t", t.exactTarget()+":", "history-limit", "10000")
 	if err := t.cmdExec.Run(historyCmd); err != nil {
 		log.InfoLog.Printf("Warning: failed to set history-limit for session %s: %v", t.sanitizedName, err)
 	}
 
 	// Enable mouse scrolling for the session
-	mouseCmd := exec.Command("tmux", "set-option", "-t", t.sanitizedName, "mouse", "on")
+	mouseCmd := exec.Command("tmux", "set-option", "-t", t.exactTarget()+":", "mouse", "on")
 	if err := t.cmdExec.Run(mouseCmd); err != nil {
 		log.InfoLog.Printf("Warning: failed to enable mouse scrolling for session %s: %v", t.sanitizedName, err)
 	}
@@ -347,7 +369,7 @@ func (t *TmuxSession) Restore() error {
 		return ErrSessionNotFound
 	}
 
-	ptmx, err := t.ptyFactory.Start(exec.Command("tmux", "attach-session", "-t", t.sanitizedName))
+	ptmx, err := t.ptyFactory.Start(exec.Command("tmux", "attach-session", "-t", t.exactTarget()))
 	if err != nil {
 		return fmt.Errorf("error opening PTY: %w", err)
 	}
@@ -575,6 +597,21 @@ func (t *TmuxSession) Detach() {
 	t.wg.Wait()
 }
 
+// Release closes this process's connection to the session (the pty running
+// `tmux attach-session`) and leaves the session, and the program in it, running. It
+// is for a caller that creates a session and then exits; Close would kill the session.
+func (t *TmuxSession) Release() error {
+	if t.ptmx == nil {
+		return nil
+	}
+	err := t.ptmx.Close()
+	t.ptmx = nil
+	if err != nil {
+		return fmt.Errorf("error closing PTY: %w", err)
+	}
+	return nil
+}
+
 // Close terminates the tmux session and cleans up resources
 func (t *TmuxSession) Close() error {
 	var errs []error
@@ -586,9 +623,11 @@ func (t *TmuxSession) Close() error {
 		t.ptmx = nil
 	}
 
-	cmd := exec.Command("tmux", "kill-session", "-t", t.sanitizedName)
+	cmd := exec.Command("tmux", "kill-session", "-t", t.exactTarget())
 	if err := t.cmdExec.Run(cmd); err != nil {
 		errs = append(errs, fmt.Errorf("error killing tmux session: %w", err))
+	} else {
+		t.created = false
 	}
 
 	if len(errs) == 0 {
@@ -630,7 +669,7 @@ func (t *TmuxSession) DoesSessionExist() bool {
 // CapturePaneContent captures the content of the tmux pane
 func (t *TmuxSession) CapturePaneContent() (string, error) {
 	// Add -e flag to preserve escape sequences (ANSI color codes)
-	cmd := exec.Command("tmux", "capture-pane", "-p", "-e", "-J", "-t", t.sanitizedName)
+	cmd := exec.Command("tmux", "capture-pane", "-p", "-e", "-J", "-t", t.exactTarget()+":")
 	output, err := t.cmdExec.Output(cmd)
 	if err != nil {
 		return "", fmt.Errorf("error capturing pane content: %v", err)
@@ -642,7 +681,7 @@ func (t *TmuxSession) CapturePaneContent() (string, error) {
 // start and end specify the starting and ending line numbers (use "-" for the start/end of history)
 func (t *TmuxSession) CapturePaneContentWithOptions(start, end string) (string, error) {
 	// Add -e flag to preserve escape sequences (ANSI color codes)
-	cmd := exec.Command("tmux", "capture-pane", "-p", "-e", "-J", "-S", start, "-E", end, "-t", t.sanitizedName)
+	cmd := exec.Command("tmux", "capture-pane", "-p", "-e", "-J", "-S", start, "-E", end, "-t", t.exactTarget()+":")
 	output, err := t.cmdExec.Output(cmd)
 	if err != nil {
 		return "", fmt.Errorf("failed to capture tmux pane content with options: %v", err)

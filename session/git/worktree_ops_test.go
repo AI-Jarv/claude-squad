@@ -1,6 +1,7 @@
 package git
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -164,5 +165,137 @@ func TestSetup_KeepsBaseCommitAcrossResume(t *testing.T) {
 	}
 	if got := g.GetBaseCommitSHA(); got != base {
 		t.Fatalf("GetBaseCommitSHA() = %q, want original base %q", got, base)
+	}
+}
+
+func newTestRepo(t *testing.T) (repoPath, worktreeDir string) {
+	t.Helper()
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+
+	repoPath = filepath.Join(t.TempDir(), "repo")
+	mustRunGit(t, "", "init", repoPath)
+	mustRunGit(t, repoPath, "config", "user.name", "Test User")
+	mustRunGit(t, repoPath, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(repoPath, "README.md"), []byte("hello\n"), 0644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	mustRunGit(t, repoPath, "add", "README.md")
+	mustRunGit(t, repoPath, "commit", "-m", "initial")
+	return repoPath, filepath.Join(tempHome, ".claude-squad", "worktrees")
+}
+
+func hasBranch(repoPath, branch string) bool {
+	return exec.Command("git", "-C", repoPath, "show-ref", "--verify", "--quiet", "refs/heads/"+branch).Run() == nil
+}
+
+// A new instance must not adopt a branch that already exists: Cleanup would later
+// delete it as the instance's own.
+func TestSetupNew_RefusesExistingBranch(t *testing.T) {
+	repoPath, worktreeDir := newTestRepo(t)
+	mustRunGit(t, repoPath, "branch", "taken")
+
+	g := &GitWorktree{repoPath: repoPath, worktreePath: filepath.Join(worktreeDir, "taken"), branchName: "taken"}
+	err := g.SetupNew()
+	if !errors.Is(err, ErrBranchExists) {
+		t.Fatalf("SetupNew() error = %v, want ErrBranchExists", err)
+	}
+	if err := g.Undo(); err != nil {
+		t.Fatalf("Undo() error = %v", err)
+	}
+	if !hasBranch(repoPath, "taken") {
+		t.Fatal("the pre-existing branch was deleted")
+	}
+	if _, err := os.Stat(g.worktreePath); !os.IsNotExist(err) {
+		t.Fatalf("a worktree was made for a refused branch, err = %v", err)
+	}
+}
+
+// A branch that appears between Setup's check and the creation is neither deleted
+// nor adopted.
+func TestSetupNewWorktree_DoesNotDeleteABranchThatAppeared(t *testing.T) {
+	repoPath, worktreeDir := newTestRepo(t)
+	mustRunGit(t, repoPath, "branch", "raced")
+
+	g := &GitWorktree{repoPath: repoPath, worktreePath: filepath.Join(worktreeDir, "raced"), branchName: "raced"}
+	if err := g.setupNewWorktree(); err == nil {
+		t.Fatal("setupNewWorktree() succeeded on an existing branch")
+	}
+	if err := g.Undo(); err != nil {
+		t.Fatalf("Undo() error = %v", err)
+	}
+	if !hasBranch(repoPath, "raced") {
+		t.Fatal("the branch that appeared was deleted")
+	}
+}
+
+// Undo removes the worktree and branch a new instance made, and for an instance on
+// a branch it was asked to use, the worktree only.
+func TestUndo_RemovesExactlyWhatSetupMade(t *testing.T) {
+	repoPath, worktreeDir := newTestRepo(t)
+	mustRunGit(t, repoPath, "branch", "kept")
+
+	fresh := &GitWorktree{repoPath: repoPath, worktreePath: filepath.Join(worktreeDir, "fresh"), branchName: "fresh"}
+	if err := fresh.SetupNew(); err != nil {
+		t.Fatalf("SetupNew() error = %v", err)
+	}
+	if fresh.GetBaseCommitSHA() == "" {
+		t.Fatal("base commit not recorded")
+	}
+	if got := mustRunGit(t, fresh.worktreePath, "branch", "--show-current"); got != "fresh\n" {
+		t.Fatalf("current branch = %q, want fresh", got)
+	}
+	existing := &GitWorktree{repoPath: repoPath, worktreePath: filepath.Join(worktreeDir, "kept"), branchName: "kept", isExistingBranch: true}
+	if err := existing.SetupNew(); err != nil {
+		t.Fatalf("SetupNew() on an existing branch error = %v", err)
+	}
+
+	for _, g := range []*GitWorktree{fresh, existing} {
+		if err := g.Undo(); err != nil {
+			t.Fatalf("Undo() error = %v", err)
+		}
+		if _, err := os.Stat(g.worktreePath); !os.IsNotExist(err) {
+			t.Fatalf("worktree %s still exists, err = %v", g.worktreePath, err)
+		}
+	}
+	if hasBranch(repoPath, "fresh") {
+		t.Fatal("the branch Setup created was not removed")
+	}
+	if !hasBranch(repoPath, "kept") {
+		t.Fatal("a branch the instance was asked to use was deleted")
+	}
+}
+
+// Another writer can remove a creator's worktree before the creator undoes its work.
+// Undo must still remove the branch the creator made, and report nothing left.
+func TestUndo_WhenTheWorktreeIsAlreadyGone(t *testing.T) {
+	repoPath, worktreeDir := newTestRepo(t)
+
+	g := &GitWorktree{repoPath: repoPath, worktreePath: filepath.Join(worktreeDir, "fresh"), branchName: "fresh"}
+	if err := g.SetupNew(); err != nil {
+		t.Fatalf("SetupNew() error = %v", err)
+	}
+	mustRunGit(t, repoPath, "worktree", "remove", "-f", g.worktreePath)
+
+	if err := g.Undo(); err != nil {
+		t.Fatalf("Undo() error = %v", err)
+	}
+	if hasBranch(repoPath, "fresh") {
+		t.Fatal("the branch Setup created was not removed")
+	}
+
+	// And when only the directory was deleted, leaving git's record of it.
+	g = &GitWorktree{repoPath: repoPath, worktreePath: filepath.Join(worktreeDir, "fresh2"), branchName: "fresh2"}
+	if err := g.SetupNew(); err != nil {
+		t.Fatalf("SetupNew() error = %v", err)
+	}
+	if err := os.RemoveAll(g.worktreePath); err != nil {
+		t.Fatalf("remove worktree directory: %v", err)
+	}
+	if err := g.Undo(); err != nil {
+		t.Fatalf("Undo() error = %v", err)
+	}
+	if hasBranch(repoPath, "fresh2") {
+		t.Fatal("the branch Setup created was not removed")
 	}
 }

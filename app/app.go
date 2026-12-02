@@ -9,6 +9,7 @@ import (
 	"claude-squad/ui"
 	"claude-squad/ui/overlay"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -464,9 +465,11 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 			m.state = stateDefault
 			m.menu.SetState(ui.StateDefault)
 
-			// Return a tea.Cmd that runs instance.Start in the background
+			// Return a tea.Cmd that creates and starts the instance in the background.
+			// The shared routine reserves the title in the stored list first, so it
+			// refuses a name, tmux session or branch that is taken, and the limit.
 			startCmd := func() tea.Msg {
-				err := instance.Start(true)
+				err := session.StartNewInstance(m.storage, instance, GlobalInstanceLimit)
 				return instanceStartedMsg{
 					instance:        instance,
 					err:             err,
@@ -552,7 +555,7 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 					m.menu.SetState(ui.StateDefault)
 
 					startCmd := func() tea.Msg {
-						err := selected.Start(true)
+						err := session.StartNewInstance(m.storage, selected, GlobalInstanceLimit)
 						return instanceStartedMsg{
 							instance:        selected,
 							err:             err,
@@ -711,6 +714,12 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 
 		// Create the kill action as a tea.Cmd
 		killAction := func() tea.Msg {
+			// An entry loaded while it was being created is brought up to date first,
+			// so the kill removes what the instance really has. One that is still
+			// being created can be killed as it is: that clears a dead creator's.
+			if err := m.storage.Refresh(selected); err != nil && !errors.Is(err, session.ErrInstanceCreating) {
+				return err
+			}
 			// Get worktree and check if branch is checked out
 			worktree, err := selected.GetGitWorktree()
 			if err != nil {
@@ -800,6 +809,14 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 		selected := m.list.GetSelectedInstance()
 		if selected == nil || selected.Status == session.Loading {
 			return m, nil
+		}
+		// An entry loaded while it was being created may be running by now.
+		wasCreating := selected.Creating()
+		if err := m.storage.Refresh(selected); err != nil {
+			return m, m.handleError(err)
+		}
+		if wasCreating && !selected.Paused() {
+			return m, tea.Batch(tea.WindowSize(), m.instanceChanged())
 		}
 		if err := selected.Resume(); err != nil {
 			return m, m.handleError(err)
