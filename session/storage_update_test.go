@@ -7,7 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestReplaceInstancesDataAgainstRealState(t *testing.T) {
+func TestUpdateInstancesDataAgainstRealState(t *testing.T) {
 	t.Run("rewrites only the named entry and keeps the rest, in order", func(t *testing.T) {
 		s := realStorage(t)
 		writeStateFileDirectly(t,
@@ -16,7 +16,9 @@ func TestReplaceInstancesDataAgainstRealState(t *testing.T) {
 			InstanceData{Title: "c", Branch: "x/c", Status: Paused},
 		)
 
-		require.NoError(t, s.ReplaceInstancesData([]InstanceData{{Title: "b", Branch: "x/b", Status: Ready}}))
+		missing, err := s.UpdateInstancesData([]InstanceData{{Title: "b", Branch: "x/b", Status: Ready}})
+		require.NoError(t, err)
+		assert.Empty(t, missing)
 
 		assert.Equal(t, []string{"a", "b", "c"}, titlesOnDisk(t))
 	})
@@ -29,7 +31,9 @@ func TestReplaceInstancesDataAgainstRealState(t *testing.T) {
 		)
 
 		// recover passes only the instances it actually restarted.
-		require.NoError(t, s.ReplaceInstancesData([]InstanceData{{Title: "recovered", Status: Running}}))
+		missing, err := s.UpdateInstancesData([]InstanceData{{Title: "recovered", Status: Running}})
+		require.NoError(t, err)
+		assert.Empty(t, missing)
 
 		assert.ElementsMatch(t, []string{"recovered", "failed"}, titlesOnDisk(t))
 	})
@@ -41,23 +45,29 @@ func TestReplaceInstancesDataAgainstRealState(t *testing.T) {
 			InstanceData{Title: "theirs", Status: Running},
 		)
 
-		require.NoError(t, s.ReplaceInstancesData([]InstanceData{{Title: "mine", Status: Ready}}))
+		missing, err := s.UpdateInstancesData([]InstanceData{{Title: "mine", Status: Ready}})
+		require.NoError(t, err)
+		assert.Empty(t, missing)
 
 		assert.Equal(t, []string{"mine", "theirs"}, titlesOnDisk(t))
 	})
 
-	t.Run("an updated entry with no stored counterpart is appended", func(t *testing.T) {
+	t.Run("an entry deleted by another writer is reported, not re-added", func(t *testing.T) {
 		s := realStorage(t)
 		writeStateFileDirectly(t, InstanceData{Title: "a", Status: Running})
 
-		require.NoError(t, s.ReplaceInstancesData([]InstanceData{{Title: "new", Status: Running}}))
+		missing, err := s.UpdateInstancesData([]InstanceData{{Title: "a", Status: Ready}, {Title: "deleted", Status: Running}})
+		require.NoError(t, err)
 
-		assert.Equal(t, []string{"a", "new"}, titlesOnDisk(t))
+		assert.Equal(t, []string{"deleted"}, missing)
+		assert.Equal(t, []string{"a"}, titlesOnDisk(t))
 	})
 
 	t.Run("empty state and no updates are not an error", func(t *testing.T) {
 		s := realStorage(t)
-		require.NoError(t, s.ReplaceInstancesData(nil))
+		missing, err := s.UpdateInstancesData(nil)
+		require.NoError(t, err)
+		assert.Empty(t, missing)
 		assert.Empty(t, titlesOnDisk(t))
 	})
 }

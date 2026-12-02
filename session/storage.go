@@ -126,20 +126,22 @@ func (s *Storage) SyncInstances(instances []*Instance) error {
 	return s.state.SaveInstances(jsonData)
 }
 
-// ReplaceInstancesData writes each updated entry over the stored entry of the same
+// UpdateInstancesData writes each updated entry over the stored entry of the same
 // title and leaves every other stored entry exactly as it is on disk, in its
-// existing order. An updated entry whose title is not stored is appended.
+// existing order. It never adds an entry: the titles of updated entries that are
+// no longer stored are returned as missing, so the caller can undo what it did for
+// them. An entry deleted by another writer while the caller worked stays deleted.
 //
 // It exists for one-shot commands (recover) that change a few instances and must
 // not drop the rest: an instance that failed to recover, one that could not be
 // loaded, or one another writer added while the command ran. Like SyncInstances it
 // re-reads through config.LoadState(), the state FILE, not this process's
 // in-memory copy.
-func (s *Storage) ReplaceInstancesData(updated []InstanceData) error {
+func (s *Storage) UpdateInstancesData(updated []InstanceData) (missing []string, err error) {
 	var stored []InstanceData
 	if raw := config.LoadState().GetInstances(); len(raw) > 0 {
 		if err := json.Unmarshal(raw, &stored); err != nil {
-			return fmt.Errorf("failed to unmarshal stored instances: %w", err)
+			return nil, fmt.Errorf("failed to unmarshal stored instances: %w", err)
 		}
 	}
 
@@ -148,25 +150,29 @@ func (s *Storage) ReplaceInstancesData(updated []InstanceData) error {
 		byTitle[d.Title] = d
 	}
 
-	data := make([]InstanceData, 0, len(stored)+len(updated))
+	data := make([]InstanceData, 0, len(stored))
+	found := make(map[string]struct{}, len(updated))
 	for _, d := range stored {
 		if u, ok := byTitle[d.Title]; ok {
 			d = u
-			delete(byTitle, d.Title)
+			found[d.Title] = struct{}{}
 		}
 		data = append(data, d)
 	}
 	for _, d := range updated {
-		if _, ok := byTitle[d.Title]; ok {
-			data = append(data, d)
+		if _, ok := found[d.Title]; !ok {
+			missing = append(missing, d.Title)
 		}
+	}
+	if len(found) == 0 {
+		return missing, nil
 	}
 
 	jsonData, err := json.Marshal(data)
 	if err != nil {
-		return fmt.Errorf("failed to marshal instances: %w", err)
+		return missing, fmt.Errorf("failed to marshal instances: %w", err)
 	}
-	return s.state.SaveInstances(jsonData)
+	return missing, s.state.SaveInstances(jsonData)
 }
 
 // LoadInstancesRaw loads instance data without starting them.

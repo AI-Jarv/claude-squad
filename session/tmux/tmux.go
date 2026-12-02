@@ -109,11 +109,27 @@ func (t *TmuxSession) StartContinue(workDir string) error {
 // `claude` when there is no conversation to continue (tmux runs the command via the shell).
 // Programs without a known continue flag are returned unchanged.
 func continueCommand(program string) string {
-	fields := strings.Fields(program)
-	if len(fields) == 0 || filepath.Base(fields[0]) != ProgramClaude {
+	if filepath.Base(programWord(program)) != ProgramClaude {
 		return program
 	}
 	return program + " --continue || " + program
+}
+
+// programWord returns the executable a program string runs, looking past a leading `env`
+// and leading NAME=value assignments, so `env CLAUDE_CONFIG_DIR=/x claude` and
+// `FOO=1 claude` are both recognized as claude. It returns "" for an empty program.
+func programWord(program string) string {
+	fields := strings.Fields(program)
+	for i, f := range fields {
+		if i == 0 && f == "env" {
+			continue
+		}
+		if eq := strings.IndexByte(f, '='); eq > 0 && !strings.ContainsAny(f[:eq], "/\"'") {
+			continue
+		}
+		return f
+	}
+	return ""
 }
 
 func (t *TmuxSession) start(workDir string, command string) error {

@@ -344,11 +344,16 @@ func TestRestoreAttachesWhenSessionExists(t *testing.T) {
 
 func TestContinueCommand(t *testing.T) {
 	tests := map[string]string{
-		"claude":                "claude --continue || claude",
-		"/usr/bin/claude --foo": "/usr/bin/claude --foo --continue || /usr/bin/claude --foo",
-		"aider --model ollama":  "aider --model ollama",
-		"codex":                 "codex",
-		"":                      "",
+		"claude":                          "claude --continue || claude",
+		"/usr/bin/claude --foo":           "/usr/bin/claude --foo --continue || /usr/bin/claude --foo",
+		"aider --model ollama":            "aider --model ollama",
+		"codex":                           "codex",
+		"":                                "",
+		"env CLAUDE_CONFIG_DIR=/x claude": "env CLAUDE_CONFIG_DIR=/x claude --continue || env CLAUDE_CONFIG_DIR=/x claude",
+		"FOO=1 BAR=2 /opt/bin/claude -v":  "FOO=1 BAR=2 /opt/bin/claude -v --continue || FOO=1 BAR=2 /opt/bin/claude -v",
+		"env FOO=1 aider":                 "env FOO=1 aider",
+		"env":                             "env",
+		"mytool --flag=claude":            "mytool --flag=claude",
 	}
 	for program, want := range tests {
 		require.Equal(t, want, continueCommand(program), "program %q", program)

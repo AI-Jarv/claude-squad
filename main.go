@@ -141,7 +141,8 @@ var (
 		Long: `Recover instances whose tmux sessions died (e.g. after a system restart)
 but whose git worktrees are still intact. Claude programs are restarted with
 --continue to pick up their previous conversation. Instances that cannot be
-recovered stay in the list unchanged, and the command exits non-zero.`,
+recovered, or whose worktree is gone, stay in the list unchanged, and the
+command exits non-zero.`,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			log.Initialize(false)
@@ -198,9 +199,18 @@ recovered stay in the list unchanged, and the command exits non-zero.`,
 				}
 			}
 
+			// An instance that should be running but has neither a tmux session nor a
+			// worktree cannot be brought back. That is a failure the caller must see.
+			deadErr := func() error {
+				if len(dead) == 0 {
+					return nil
+				}
+				return fmt.Errorf("%d instance(s) are dead and cannot be recovered (worktree missing)", len(dead))
+			}
+
 			if len(recoverable) == 0 {
 				fmt.Println("\nNo recoverable instances found.")
-				return nil
+				return deadErr()
 			}
 
 			fmt.Printf("\nRecoverable (%d):\n", len(recoverable))
@@ -228,12 +238,29 @@ recovered stay in the list unchanged, and the command exits non-zero.`,
 			}
 
 			if len(recovered) > 0 {
-				if err := storage.ReplaceInstancesData(recovered); err != nil {
+				missing, err := storage.UpdateInstancesData(recovered)
+				if err != nil {
 					return fmt.Errorf("failed to save instances: %w", err)
+				}
+				// Deleted by another writer while it was being restarted: it stays deleted,
+				// so stop the session that was just started for it.
+				for _, title := range missing {
+					fmt.Printf("  ⚠ %s was removed from the list during recovery; stopping its session\n", title)
+					for _, d := range recovered {
+						if d.Title == title {
+							if err := tmux.NewTmuxSession(d.Title, d.Program).Close(); err != nil {
+								fmt.Printf("  ✗ Failed to stop %s: %v\n", title, err)
+								failed++
+							}
+						}
+					}
 				}
 			}
 			if failed > 0 {
 				return fmt.Errorf("%d instance(s) could not be recovered; they are unchanged in the list", failed)
+			}
+			if err := deadErr(); err != nil {
+				return err
 			}
 
 			fmt.Println("\nRecovery complete. Run 'cs' to manage your instances.")
