@@ -1,7 +1,6 @@
 package main
 
 import (
-	"claude-squad/app"
 	"claude-squad/config"
 	"claude-squad/log"
 	"claude-squad/session"
@@ -92,8 +91,11 @@ type newDeps struct {
 	create func(opts session.CreateOptions) (newAgent, error)
 	// program resolves the --program value: a profile name or a command.
 	program func(flag string) string
-	stdout  io.Writer
-	stderr  io.Writer
+	// limit is the most instances that can exist (instance_limit in config.json). Zero
+	// means config.DefaultInstanceLimit.
+	limit  int
+	stdout io.Writer
+	stderr io.Writer
 }
 
 type instanceAgent struct{ *session.Instance }
@@ -192,6 +194,11 @@ func runNew(o newOptions, path string, d newDeps) (err error) {
 				"so it could arrive as several messages (pass --agent-kind claude, codex, aider or gemini)", program)}
 	}
 
+	limit := d.limit
+	if limit <= 0 {
+		limit = config.DefaultInstanceLimit
+	}
+
 	// Steps 1 to 3: reserve, create and start, save the real state. Part 2's routine
 	// does all three, and removes what it made and the reservation if one fails.
 	agent, err := d.create(session.CreateOptions{
@@ -201,10 +208,10 @@ func runNew(o newOptions, path string, d newDeps) (err error) {
 			Program: program,
 			Branch:  o.branch,
 		},
-		Limit: app.GlobalInstanceLimit,
+		Limit: limit,
 	})
 	if err != nil {
-		return &exitError{exitFailed, describeCreateError(err)}
+		return &exitError{exitFailed, describeCreateError(err, limit)}
 	}
 	created = true
 	// This process is about to exit, not to keep the session: let go of it, and of
@@ -251,7 +258,7 @@ func runNew(o newOptions, path string, d newDeps) (err error) {
 }
 
 // describeCreateError adds to each refusal the way out of it.
-func describeCreateError(err error) error {
+func describeCreateError(err error, limit int) error {
 	switch {
 	case errors.Is(err, session.ErrTitleExists):
 		return fmt.Errorf("not created: %w (choose another --title)", err)
@@ -260,7 +267,7 @@ func describeCreateError(err error) error {
 	case errors.Is(err, git.ErrBranchExists):
 		return fmt.Errorf("not created: %w (pass --branch to use an existing branch)", err)
 	case errors.Is(err, session.ErrInstanceLimit):
-		return fmt.Errorf("not created: %w (at most %d)", err, app.GlobalInstanceLimit)
+		return fmt.Errorf("not created: %w (at most %d; the limit is the instance_limit setting in config.json)", err, limit)
 	}
 	return fmt.Errorf("not created: %w", err)
 }
@@ -339,6 +346,7 @@ Exit status:
 					return instanceAgent{inst}, nil
 				},
 				program: func(flag string) string { return resolveProgram(cfg, flag) },
+				limit:   cfg.GetInstanceLimit(),
 				stdout:  cmd.OutOrStdout(),
 				stderr:  cmd.ErrOrStderr(),
 			})

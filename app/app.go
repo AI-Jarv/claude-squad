@@ -23,7 +23,14 @@ import (
 	"golang.org/x/term"
 )
 
-const GlobalInstanceLimit = 10
+// checkInstanceLimit returns an error naming the setting when the list is full.
+func (m *home) checkInstanceLimit() error {
+	limit := m.appConfig.GetInstanceLimit()
+	if m.list.NumInstances() >= limit {
+		return fmt.Errorf("you can't create more than %d instances (the instance_limit setting in config.json)", limit)
+	}
+	return nil
+}
 
 // Run is the main entrypoint into the application.
 func Run(ctx context.Context, program string, autoYes bool) error {
@@ -475,7 +482,7 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 			// The shared routine reserves the title in the stored list first, so it
 			// refuses a name, tmux session or branch that is taken, and the limit.
 			startCmd := func() tea.Msg {
-				err := session.StartNewInstance(m.storage, instance, GlobalInstanceLimit)
+				err := session.StartNewInstance(m.storage, instance, m.appConfig.GetInstanceLimit())
 				return instanceStartedMsg{
 					instance:        instance,
 					err:             err,
@@ -561,7 +568,7 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 					m.menu.SetState(ui.StateDefault)
 
 					startCmd := func() tea.Msg {
-						err := session.StartNewInstance(m.storage, selected, GlobalInstanceLimit)
+						err := session.StartNewInstance(m.storage, selected, m.appConfig.GetInstanceLimit())
 						return instanceStartedMsg{
 							instance:        selected,
 							err:             err,
@@ -648,9 +655,8 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 	case keys.KeyHelp:
 		return m.showHelpScreen(helpTypeGeneral{}, nil)
 	case keys.KeyPrompt:
-		if m.list.NumInstances() >= GlobalInstanceLimit {
-			return m, m.handleError(
-				fmt.Errorf("you can't create more than %d instances", GlobalInstanceLimit))
+		if err := m.checkInstanceLimit(); err != nil {
+			return m, m.handleError(err)
 		}
 
 		// Start a background fetch so branches are up to date by the time the picker opens
@@ -677,9 +683,8 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 
 		return m, fetchCmd
 	case keys.KeyNew:
-		if m.list.NumInstances() >= GlobalInstanceLimit {
-			return m, m.handleError(
-				fmt.Errorf("you can't create more than %d instances", GlobalInstanceLimit))
+		if err := m.checkInstanceLimit(); err != nil {
+			return m, m.handleError(err)
 		}
 		instance, err := session.NewInstance(session.InstanceOptions{
 			Title:   "",

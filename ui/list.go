@@ -27,23 +27,36 @@ var removedLinesStyle = lipgloss.NewStyle().
 var pausedStyle = lipgloss.NewStyle().
 	Foreground(lipgloss.AdaptiveColor{Light: "#888888", Dark: "#888888"})
 
+// Each agent takes two rows, the title and the branch, with no blank row around them.
 var titleStyle = lipgloss.NewStyle().
-	Padding(1, 1, 0, 1).
+	Padding(0, 1).
 	Foreground(lipgloss.AdaptiveColor{Light: "#1a1a1a", Dark: "#dddddd"})
 
 var listDescStyle = lipgloss.NewStyle().
-	Padding(0, 1, 1, 1).
+	Padding(0, 1).
 	Foreground(lipgloss.AdaptiveColor{Light: "#A49FA5", Dark: "#777777"})
 
 var selectedTitleStyle = lipgloss.NewStyle().
-	Padding(1, 1, 0, 1).
+	Padding(0, 1).
 	Background(lipgloss.Color("#dde4f0")).
 	Foreground(lipgloss.AdaptiveColor{Light: "#1a1a1a", Dark: "#1a1a1a"})
 
 var selectedDescStyle = lipgloss.NewStyle().
-	Padding(0, 1, 1, 1).
+	Padding(0, 1).
 	Background(lipgloss.Color("#dde4f0")).
 	Foreground(lipgloss.AdaptiveColor{Light: "#1a1a1a", Dark: "#1a1a1a"})
+
+// moreStyle is the dim "↑ 3 more" / "↓ 5 more" line for the agents scrolled out of view.
+var moreStyle = lipgloss.NewStyle().
+	Padding(0, 1).
+	Foreground(lipgloss.AdaptiveColor{Light: "#A49FA5", Dark: "#777777"})
+
+const (
+	// listHeaderRows is what String writes above the first agent: two blank rows, the
+	// "Instances" title and a blank row.
+	listHeaderRows = 4
+	rowsPerItem    = 2
+)
 
 var mainTitle = lipgloss.NewStyle().
 	Background(lipgloss.Color("62")).
@@ -57,8 +70,10 @@ type List struct {
 	items         []*session.Instance
 	selectedIdx   int
 	height, width int
-	renderer      *InstanceRenderer
-	autoyes       bool
+	// offset is the index of the first agent drawn, when they do not all fit.
+	offset   int
+	renderer *InstanceRenderer
+	autoyes  bool
 
 	// map of repo name to number of instances using it. Used to display the repo name only if there are
 	// multiple repos in play.
@@ -79,6 +94,42 @@ func (l *List) SetSize(width, height int) {
 	l.width = width
 	l.height = height
 	l.renderer.setWidth(width)
+	l.ensureVisible()
+}
+
+// capacity returns how many agents are drawn at once, and whether the list overflows.
+// An overflowing list keeps two rows for the "more" lines above and below.
+func (l *List) capacity() (n int, overflow bool) {
+	rows := l.height - listHeaderRows
+	if l.height <= 0 || len(l.items)*rowsPerItem <= rows {
+		return len(l.items), false
+	}
+	n = (rows - 2) / rowsPerItem
+	if n < 1 {
+		n = 1
+	}
+	return n, true
+}
+
+// ensureVisible scrolls the list, if it must, so the selected agent is drawn.
+func (l *List) ensureVisible() {
+	n, overflow := l.capacity()
+	if !overflow {
+		l.offset = 0
+		return
+	}
+	if l.selectedIdx < l.offset {
+		l.offset = l.selectedIdx
+	}
+	if l.selectedIdx >= l.offset+n {
+		l.offset = l.selectedIdx - n + 1
+	}
+	if maxOffset := len(l.items) - n; l.offset > maxOffset {
+		l.offset = maxOffset
+	}
+	if l.offset < 0 {
+		l.offset = 0
+	}
 }
 
 // SetSessionPreviewSize sets the height and width for the tmux sessions. This makes the stdout line have the correct
@@ -252,14 +303,35 @@ func (l *List) String() string {
 	b.WriteString("\n")
 	b.WriteString("\n")
 
-	// Render the list.
-	for i, item := range l.items {
-		b.WriteString(l.renderer.Render(item, i+1, i == l.selectedIdx, len(l.repos) > 1))
-		if i != len(l.items)-1 {
-			b.WriteString("\n\n")
+	// Render the list: the agents that fit, around the selected one, and a dim line for
+	// each side that has agents out of view.
+	l.ensureVisible()
+	n, overflow := l.capacity()
+	end := l.offset + n
+	if overflow {
+		b.WriteString(l.moreLine("↑", l.offset))
+		b.WriteString("\n")
+	}
+	for i := l.offset; i < end && i < len(l.items); i++ {
+		b.WriteString(l.renderer.Render(l.items[i], i+1, i == l.selectedIdx, len(l.repos) > 1))
+		if i != end-1 && i != len(l.items)-1 {
+			b.WriteString("\n")
 		}
 	}
+	if overflow {
+		b.WriteString("\n")
+		b.WriteString(l.moreLine("↓", len(l.items)-end))
+	}
 	return lipgloss.Place(l.width, l.height, lipgloss.Left, lipgloss.Top, b.String())
+}
+
+// moreLine is the row that says how many agents are out of view on one side; it is
+// blank when there are none, so the agents do not move as the list scrolls.
+func (l *List) moreLine(arrow string, hidden int) string {
+	if hidden <= 0 {
+		return ""
+	}
+	return moreStyle.Render(fmt.Sprintf("%s %d more", arrow, hidden))
 }
 
 // Down selects the next item in the list.

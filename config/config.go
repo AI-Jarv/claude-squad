@@ -44,6 +44,20 @@ type Config struct {
 	BranchPrefix string `json:"branch_prefix"`
 	// Profiles is a list of named program profiles.
 	Profiles []Profile `json:"profiles,omitempty"`
+	// InstanceLimit is the most instances that can exist at once. Zero, or a missing
+	// key, means DefaultInstanceLimit.
+	InstanceLimit int `json:"instance_limit,omitempty"`
+}
+
+// DefaultInstanceLimit is the instance limit when instance_limit is not set.
+const DefaultInstanceLimit = 10
+
+// GetInstanceLimit returns the most instances that can exist at once.
+func (c *Config) GetInstanceLimit() int {
+	if c == nil || c.InstanceLimit <= 0 {
+		return DefaultInstanceLimit
+	}
+	return c.InstanceLimit
 }
 
 // GetProgram returns the program to run. If Profiles is non-empty and

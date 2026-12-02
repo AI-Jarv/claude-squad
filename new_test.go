@@ -54,6 +54,7 @@ type harness struct {
 	createErr    error
 	createPanics bool
 	got          []session.CreateOptions
+	limit        int // instance_limit; zero is the default
 	out, errOut  bytes.Buffer
 }
 
@@ -70,6 +71,7 @@ func (h *harness) deps() newDeps {
 			return h.agent, nil
 		},
 		program: func(flag string) string { return "prog:" + flag },
+		limit:   h.limit,
 		stdout:  &h.out,
 		stderr:  &h.errOut,
 	}
@@ -228,6 +230,28 @@ func TestNewRefusalsAreExit1(t *testing.T) {
 			assert.Equal(t, 0, h.agent.released, "nothing was created to release")
 		})
 	}
+}
+
+// The limit is the instance_limit setting, and the refusal names it.
+func TestNewUsesTheConfiguredInstanceLimit(t *testing.T) {
+	t.Run("set", func(t *testing.T) {
+		h := &harness{agent: &fakeAgent{}, limit: 40}
+		require.NoError(t, runNew(opts(), "/repo", h.deps()))
+		require.Len(t, h.got, 1)
+		assert.Equal(t, 40, h.got[0].Limit)
+	})
+	t.Run("not set means the default", func(t *testing.T) {
+		h := &harness{agent: &fakeAgent{}}
+		require.NoError(t, runNew(opts(), "/repo", h.deps()))
+		assert.Equal(t, 10, h.got[0].Limit)
+	})
+	t.Run("the refusal names the setting and the limit", func(t *testing.T) {
+		h := &harness{agent: &fakeAgent{}, limit: 40, createErr: session.ErrInstanceLimit}
+		err := runNew(opts(), "/repo", h.deps())
+		assert.Equal(t, 1, exitCode(err))
+		assert.Contains(t, err.Error(), "instance_limit")
+		assert.Contains(t, err.Error(), "at most 40")
+	})
 }
 
 func TestNewArgumentHandling(t *testing.T) {
