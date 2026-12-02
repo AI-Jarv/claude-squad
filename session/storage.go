@@ -2,8 +2,12 @@ package session
 
 import (
 	"claude-squad/config"
+	"claude-squad/log"
+	"claude-squad/session/tmux"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -41,138 +45,210 @@ type DiffStatsData struct {
 	Content string `json:"content"`
 }
 
-// Storage handles saving and loading instances using the state interface
+// Errors returned by InsertInstanceData.
+var (
+	// ErrTitleExists means an instance with the same title, or a title that maps to
+	// the same tmux session name, is already stored.
+	ErrTitleExists = errors.New("an instance with that name already exists")
+	// ErrInstanceLimit means the stored list is already at the limit.
+	ErrInstanceLimit = errors.New("instance limit reached")
+)
+
+// Storage handles saving and loading instances using the state interface.
+//
+// Every write goes through mutate: under the state lock it re-reads the stored list
+// from the state FILE, changes it, and writes it back. No write saves a list this
+// process read earlier, so one process cannot erase what another wrote.
 type Storage struct {
 	state config.InstanceStorage
+
+	// known holds the titles this process has seen in the stored list (loaded, or
+	// written by it). SyncInstances uses it to tell an instance it has just created
+	// (not known, so insert it) from one another writer deleted (known but no longer
+	// stored, so leave it deleted).
+	mu    sync.Mutex
+	known map[string]struct{}
 }
 
 // NewStorage creates a new storage instance
 func NewStorage(state config.InstanceStorage) (*Storage, error) {
 	return &Storage{
 		state: state,
+		known: make(map[string]struct{}),
 	}, nil
 }
 
-// SaveInstances saves the list of instances to disk
+// mutate applies fn to the stored list as it is in the state file right now, under
+// the state lock, and stores what fn returns. If fn returns an error nothing is
+// written. fn must not call back into Storage.
+func (s *Storage) mutate(fn func(stored []InstanceData) ([]InstanceData, error)) error {
+	return s.state.UpdateInstances(func(raw json.RawMessage) (json.RawMessage, error) {
+		var stored []InstanceData
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &stored); err != nil {
+				return nil, fmt.Errorf("failed to unmarshal stored instances: %w", err)
+			}
+		}
+		updated, err := fn(stored)
+		if err != nil {
+			return nil, err
+		}
+		if updated == nil {
+			updated = []InstanceData{}
+		}
+		jsonData, err := json.Marshal(updated)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal instances: %w", err)
+		}
+		return jsonData, nil
+	})
+}
+
+func (s *Storage) markKnown(titles ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, t := range titles {
+		s.known[t] = struct{}{}
+	}
+}
+
+func (s *Storage) forget(title string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.known, title)
+}
+
+func (s *Storage) isKnown(title string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.known[title]
+	return ok
+}
+
+// SaveInstances replaces the stored list with exactly these instances. Anything
+// another writer stored is discarded, so nothing in the application calls it; it
+// remains for callers that really mean "this is the whole list".
 func (s *Storage) SaveInstances(instances []*Instance) error {
-	// Convert instances to InstanceData
 	data := make([]InstanceData, 0)
 	for _, instance := range instances {
 		if instance.Started() {
 			data = append(data, instance.ToInstanceData())
 		}
 	}
-
-	// Marshal to JSON
-	jsonData, err := json.Marshal(data)
-	if err != nil {
-		return fmt.Errorf("failed to marshal instances: %w", err)
+	if err := s.mutate(func([]InstanceData) ([]InstanceData, error) { return data, nil }); err != nil {
+		return err
 	}
-
-	return s.state.SaveInstances(jsonData)
+	for _, d := range data {
+		s.markKnown(d.Title)
+	}
+	return nil
 }
 
-// SyncInstances saves the caller's instances without discarding instances that
-// another writer added since this process read state.
+// SyncInstances saves the caller's started instances without discarding what other
+// writers did since this process read the list:
 //
-// SaveInstances writes the caller's list verbatim. That is correct for
-// DeleteInstance and UpdateInstance, which compute the exact list they intend
-// to persist, and wrong for a caller that only means "save what I have":
-// anything a second writer added is erased. Because the worktree and tmux
-// session are created before the save, the erased session keeps running while
-// vanishing from every list, which is indistinguishable from a display bug.
+//   - an instance that is stored is updated with the caller's copy;
+//   - an instance this process has not seen stored before is new, and is inserted;
+//   - an instance this process has seen stored, but which is no longer stored, was
+//     deleted by another writer. It stays deleted;
+//   - stored instances the caller does not hold are kept as they are.
 //
-// ⚠ It re-reads through config.LoadState(), which reads the state FILE. It must
-// NOT use s.state.GetInstances(): that returns State.InstancesData, an in-memory
-// field populated once at startup, so the "re-read" would return this process's
-// own stale copy and the merge would be a no-op. That mistake passes every test
-// written against a fake and fails immediately against a second live writer.
+// Omitting an instance therefore does NOT delete it -- use DeleteInstance.
 //
-// The merge works on InstanceData rather than *Instance because LoadInstances
-// calls FromInstanceData, which calls Start(false) and restores a tmux session
-// per entry. A save must not attach to anything.
-//
-// The caller's copy wins for any title it holds; titles only on disk are carried
-// through. ⚠ Omitting an instance therefore does NOT delete it -- use
-// DeleteInstance, which is why the merge cannot live inside SaveInstances.
+// It works on InstanceData rather than *Instance because LoadInstances calls
+// FromInstanceData, which restores a tmux session per entry. A save must not attach
+// to anything.
 func (s *Storage) SyncInstances(instances []*Instance) error {
-	data := make([]InstanceData, 0, len(instances))
-	held := make(map[string]struct{}, len(instances))
+	held := make([]InstanceData, 0, len(instances))
 	for _, instance := range instances {
-		if !instance.Started() {
-			continue
-		}
-		d := instance.ToInstanceData()
-		data = append(data, d)
-		held[d.Title] = struct{}{}
-	}
-
-	var stored []InstanceData
-	if raw := config.LoadState().GetInstances(); len(raw) > 0 {
-		if err := json.Unmarshal(raw, &stored); err != nil {
-			return fmt.Errorf("failed to unmarshal stored instances: %w", err)
-		}
-	}
-	for _, d := range stored {
-		if _, ok := held[d.Title]; !ok {
-			data = append(data, d)
+		if instance.Started() {
+			held = append(held, instance.ToInstanceData())
 		}
 	}
 
-	jsonData, err := json.Marshal(data)
+	var written, dropped []string
+	err := s.mutate(func(stored []InstanceData) ([]InstanceData, error) {
+		written, dropped = nil, nil
+		index := make(map[string]int, len(stored))
+		for i, d := range stored {
+			index[d.Title] = i
+		}
+		for _, d := range held {
+			if i, ok := index[d.Title]; ok {
+				stored[i] = d
+				written = append(written, d.Title)
+			} else if !s.isKnown(d.Title) {
+				stored = append(stored, d)
+				written = append(written, d.Title)
+			} else {
+				dropped = append(dropped, d.Title)
+			}
+		}
+		return stored, nil
+	})
 	if err != nil {
-		return fmt.Errorf("failed to marshal instances: %w", err)
+		return err
 	}
-	return s.state.SaveInstances(jsonData)
+	s.markKnown(written...)
+	for _, title := range dropped {
+		log.WarningLog.Printf("instance %s was removed from the stored list by another writer; not saving it", title)
+	}
+	return nil
+}
+
+// InsertInstanceData adds one entry to the stored list. It fails with ErrTitleExists
+// if an entry has the same title or a title that maps to the same tmux session name,
+// and with ErrInstanceLimit if the list already holds limit entries (limit <= 0 means
+// no limit). The check and the insert happen under the state lock, so two inserters
+// cannot both take the last slot or the same name.
+func (s *Storage) InsertInstanceData(data InstanceData, limit int) error {
+	name := tmux.SessionName(data.Title)
+	err := s.mutate(func(stored []InstanceData) ([]InstanceData, error) {
+		for _, d := range stored {
+			if d.Title == data.Title || tmux.SessionName(d.Title) == name {
+				return nil, fmt.Errorf("%w: %s", ErrTitleExists, d.Title)
+			}
+		}
+		if limit > 0 && len(stored) >= limit {
+			return nil, fmt.Errorf("%w (%d)", ErrInstanceLimit, limit)
+		}
+		return append(stored, data), nil
+	})
+	if err != nil {
+		return err
+	}
+	s.markKnown(data.Title)
+	return nil
 }
 
 // UpdateInstancesData writes each updated entry over the stored entry of the same
-// title and leaves every other stored entry exactly as it is on disk, in its
-// existing order. It never adds an entry: the titles of updated entries that are
-// no longer stored are returned as missing, so the caller can undo what it did for
-// them. An entry deleted by another writer while the caller worked stays deleted.
-//
-// It exists for one-shot commands (recover) that change a few instances and must
-// not drop the rest: an instance that failed to recover, one that could not be
-// loaded, or one another writer added while the command ran. Like SyncInstances it
-// re-reads through config.LoadState(), the state FILE, not this process's
-// in-memory copy.
+// title and leaves every other stored entry exactly as it is, in its existing
+// order. It never adds an entry: the titles of updated entries that are no longer
+// stored are returned as missing, so the caller can undo what it did for them. An
+// entry deleted by another writer while the caller worked stays deleted.
 func (s *Storage) UpdateInstancesData(updated []InstanceData) (missing []string, err error) {
-	var stored []InstanceData
-	if raw := config.LoadState().GetInstances(); len(raw) > 0 {
-		if err := json.Unmarshal(raw, &stored); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal stored instances: %w", err)
+	var found []string
+	err = s.mutate(func(stored []InstanceData) ([]InstanceData, error) {
+		found, missing = nil, nil
+		index := make(map[string]int, len(stored))
+		for i, d := range stored {
+			index[d.Title] = i
 		}
-	}
-
-	byTitle := make(map[string]InstanceData, len(updated))
-	for _, d := range updated {
-		byTitle[d.Title] = d
-	}
-
-	data := make([]InstanceData, 0, len(stored))
-	found := make(map[string]struct{}, len(updated))
-	for _, d := range stored {
-		if u, ok := byTitle[d.Title]; ok {
-			d = u
-			found[d.Title] = struct{}{}
+		for _, d := range updated {
+			if i, ok := index[d.Title]; ok {
+				stored[i] = d
+				found = append(found, d.Title)
+			} else {
+				missing = append(missing, d.Title)
+			}
 		}
-		data = append(data, d)
-	}
-	for _, d := range updated {
-		if _, ok := found[d.Title]; !ok {
-			missing = append(missing, d.Title)
-		}
-	}
-	if len(found) == 0 {
-		return missing, nil
-	}
-
-	jsonData, err := json.Marshal(data)
+		return stored, nil
+	})
 	if err != nil {
-		return missing, fmt.Errorf("failed to marshal instances: %w", err)
+		return nil, err
 	}
-	return missing, s.state.SaveInstances(jsonData)
+	s.markKnown(found...)
+	return missing, nil
 }
 
 // LoadInstancesRaw loads instance data without starting them.
@@ -205,61 +281,52 @@ func (s *Storage) LoadInstances() ([]*Instance, error) {
 		}
 		instances[i] = instance
 	}
+	for _, data := range instancesData {
+		s.markKnown(data.Title)
+	}
 
 	return instances, nil
 }
 
-// DeleteInstance removes an instance from storage
+// DeleteInstance removes the entry with this title from the stored list, leaving
+// every other entry as it is. It does not load or attach to any instance.
 func (s *Storage) DeleteInstance(title string) error {
-	instances, err := s.LoadInstances()
-	if err != nil {
-		return fmt.Errorf("failed to load instances: %w", err)
-	}
-
-	found := false
-	newInstances := make([]*Instance, 0)
-	for _, instance := range instances {
-		data := instance.ToInstanceData()
-		if data.Title != title {
-			newInstances = append(newInstances, instance)
-		} else {
-			found = true
+	err := s.mutate(func(stored []InstanceData) ([]InstanceData, error) {
+		kept := make([]InstanceData, 0, len(stored))
+		for _, d := range stored {
+			if d.Title != title {
+				kept = append(kept, d)
+			}
 		}
+		if len(kept) == len(stored) {
+			return nil, fmt.Errorf("instance not found: %s", title)
+		}
+		return kept, nil
+	})
+	if err != nil {
+		return err
 	}
-
-	if !found {
-		return fmt.Errorf("instance not found: %s", title)
-	}
-
-	return s.SaveInstances(newInstances)
+	s.forget(title)
+	return nil
 }
 
 // UpdateInstance updates an existing instance in storage
 func (s *Storage) UpdateInstance(instance *Instance) error {
-	instances, err := s.LoadInstances()
-	if err != nil {
-		return fmt.Errorf("failed to load instances: %w", err)
-	}
-
 	data := instance.ToInstanceData()
-	found := false
-	for i, existing := range instances {
-		existingData := existing.ToInstanceData()
-		if existingData.Title == data.Title {
-			instances[i] = instance
-			found = true
-			break
-		}
+	missing, err := s.UpdateInstancesData([]InstanceData{data})
+	if err != nil {
+		return err
 	}
-
-	if !found {
+	if len(missing) > 0 {
 		return fmt.Errorf("instance not found: %s", data.Title)
 	}
-
-	return s.SaveInstances(instances)
+	return nil
 }
 
 // DeleteAllInstances removes all stored instances
 func (s *Storage) DeleteAllInstances() error {
+	s.mu.Lock()
+	s.known = make(map[string]struct{})
+	s.mu.Unlock()
 	return s.state.DeleteAllInstances()
 }

@@ -96,7 +96,7 @@ func TestSyncInstancesAgainstRealState(t *testing.T) {
 		require.NoError(t, s.SaveInstances([]*Instance{started("mine", "b1")}))
 
 		assert.Equal(t, []string{"mine"}, titlesOnDisk(t),
-			"SaveInstances is verbatim by design -- DeleteInstance depends on it")
+			"SaveInstances replaces the whole list by design; nothing in the application calls it")
 	})
 
 	t.Run("the caller's copy wins for a title it holds", func(t *testing.T) {
@@ -124,14 +124,11 @@ func TestSyncInstancesAgainstRealState(t *testing.T) {
 		assert.Equal(t, []string{"first"}, titlesOnDisk(t))
 	})
 
-	t.Run("REGRESSION: merging inside SaveInstances would resurrect deletions", func(t *testing.T) {
-		// DeleteInstance computes the exact list it wants and hands it to
-		// SaveInstances. If that merged with disk the deleted entry would return,
-		// which is why the merge lives in SyncInstances instead.
-		// Seeded THROUGH this Storage, not behind its back: DeleteInstance reads
-		// via s.state, which is an in-memory copy, so an external write would not
-		// be visible to it. That staleness is real but it is a separate defect --
-		// this guard is about SaveInstances staying verbatim.
+	t.Run("REGRESSION: a delete removes the entry and nothing merges it back", func(t *testing.T) {
+		// DeleteInstance removes its entry from the list as freshly read under the
+		// state lock. A later sync or save by the same Storage must not bring it
+		// back. Deletes against another writer's changes are covered in
+		// storage_multiwriter_test.go.
 		s := realStorage(t)
 		require.NoError(t, s.SaveInstances([]*Instance{
 			started("keep", "b1"),

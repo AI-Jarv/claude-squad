@@ -81,7 +81,15 @@ func RunDaemon(cfg *config.Config) error {
 	close(stopCh)
 	wg.Wait()
 
-	if err := storage.SaveInstances(instances); err != nil {
+	// Update only the instances the daemon loaded. Its list is as old as its start:
+	// saving it whole would erase instances created since, and re-add deleted ones.
+	data := make([]session.InstanceData, 0, len(instances))
+	for _, instance := range instances {
+		if instance.Started() {
+			data = append(data, instance.ToInstanceData())
+		}
+	}
+	if _, err := storage.UpdateInstancesData(data); err != nil {
 		log.ErrorLog.Printf("failed to save instances when terminating daemon: %v", err)
 	}
 	return nil
