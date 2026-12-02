@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -135,4 +137,156 @@ func TestConcurrentFieldUpdatesAreNotLost(t *testing.T) {
 	}
 	wg.Wait()
 	assert.Equal(t, ^uint32(0), LoadState().GetHelpScreensSeen())
+}
+
+func TestHelpFlagsFromTwoProcessesAreCombined(t *testing.T) {
+	statePathForTest(t)
+	a, b := LoadState(), LoadState()
+	require.NoError(t, a.SetHelpScreensSeen(a.GetHelpScreensSeen()|1))
+	require.NoError(t, b.SetHelpScreensSeen(b.GetHelpScreensSeen()|4)) // b never saw a's bit
+	assert.Equal(t, uint32(5), LoadState().GetHelpScreensSeen())
+	assert.Equal(t, uint32(5), b.GetHelpScreensSeen())
+}
+
+func TestWriteKeepsAPrivateFileMode(t *testing.T) {
+	path := statePathForTest(t)
+	require.NoError(t, LoadState().SetHelpScreensSeen(1))
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o644), info.Mode().Perm())
+
+	require.NoError(t, os.Chmod(path, 0o600))
+	require.NoError(t, LoadState().SetHelpScreensSeen(2))
+	info, err = os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+}
+
+// Deterministic: while the lock is held, a writer does not get in; once it is
+// released, it does.
+func TestUpdateStateWaitsForTheLock(t *testing.T) {
+	path := statePathForTest(t)
+	unlock, err := lockStateFile(filepath.Join(filepath.Dir(path), LockFileName))
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- UpdateState(func(s *State) error {
+			s.HelpScreensSeen = 1
+			return nil
+		})
+	}()
+
+	select {
+	case err := <-done:
+		unlock()
+		t.Fatalf("UpdateState finished while the lock was held (err=%v)", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	_, statErr := os.Stat(path)
+	assert.True(t, os.IsNotExist(statErr), "nothing is written while the lock is held")
+
+	unlock()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("UpdateState did not finish after the lock was released")
+	}
+}
+
+func TestUpdateStateGivesUpOnAStuckLock(t *testing.T) {
+	path := statePathForTest(t)
+	old := lockTimeout
+	lockTimeout = 200 * time.Millisecond
+	defer func() { lockTimeout = old }()
+
+	unlock, err := lockStateFile(filepath.Join(filepath.Dir(path), LockFileName))
+	require.NoError(t, err)
+	defer unlock()
+
+	err = UpdateState(func(*State) error { return nil })
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "locked by another process")
+}
+
+func tempFilesIn(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	var found []string
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp-") {
+			found = append(found, e.Name())
+		}
+	}
+	return found
+}
+
+func TestAFailedWriteLeavesNoTemporaryFile(t *testing.T) {
+	path := statePathForTest(t)
+	// A non-empty directory where the state file should be: reading it fails.
+	require.NoError(t, os.MkdirAll(filepath.Join(path, "x"), 0o755))
+	require.Error(t, UpdateState(func(*State) error { return nil }))
+	assert.Empty(t, tempFilesIn(t, filepath.Dir(path)))
+
+	// And the rename itself failing: write straight to the directory path.
+	require.Error(t, writeStateFile(path, DefaultState()))
+	assert.Empty(t, tempFilesIn(t, filepath.Dir(path)))
+}
+
+func TestAWriteRemovesTemporaryFilesAKilledWriterLeft(t *testing.T) {
+	path := statePathForTest(t)
+	leftover := filepath.Join(filepath.Dir(path), StateFileName+".tmp-123456")
+	require.NoError(t, os.WriteFile(leftover, []byte("partial"), 0o600))
+	require.NoError(t, LoadState().SetHelpScreensSeen(1))
+	assert.Empty(t, tempFilesIn(t, filepath.Dir(path)))
+}
+
+func TestAZeroLengthStateFileIsTreatedAsMissing(t *testing.T) {
+	path := statePathForTest(t)
+	require.NoError(t, os.WriteFile(path, nil, 0o644))
+	state, err := LoadStateStrict()
+	require.NoError(t, err)
+	assert.JSONEq(t, "[]", string(state.GetInstances()))
+	require.NoError(t, state.SetHelpScreensSeen(1))
+	assert.Equal(t, uint32(1), LoadState().GetHelpScreensSeen())
+}
+
+func TestACorruptStateFileIsAnErrorToStrictLoadAndOnlyResetReplacesIt(t *testing.T) {
+	path := statePathForTest(t)
+	broken := []byte(`{"instances": [{"title": "a"`)
+	require.NoError(t, os.WriteFile(path, broken, 0o644))
+
+	_, err := LoadStateStrict()
+	require.ErrorIs(t, err, ErrStateCorrupt)
+	assert.JSONEq(t, "[]", string(LoadState().GetInstances()), "LoadState still falls back to defaults")
+
+	require.NoError(t, LoadState().DeleteAllInstances())
+	state, err := LoadStateStrict()
+	require.NoError(t, err)
+	assert.JSONEq(t, "[]", string(state.GetInstances()))
+
+	aside, err := filepath.Glob(path + ".corrupt-*")
+	require.NoError(t, err)
+	require.Len(t, aside, 1)
+	kept, err := os.ReadFile(aside[0])
+	require.NoError(t, err)
+	assert.Equal(t, broken, kept, "the unreadable file is kept, not destroyed")
+}
+
+func TestASymlinkedStateFileIsWrittenThroughTheLink(t *testing.T) {
+	path := statePathForTest(t)
+	target := filepath.Join(t.TempDir(), "real-state.json")
+	require.NoError(t, os.WriteFile(target, []byte(`{"help_screens_seen": 0, "instances": []}`), 0o644))
+	require.NoError(t, os.Symlink(target, path))
+
+	require.NoError(t, LoadState().SetHelpScreensSeen(3))
+
+	info, err := os.Lstat(path)
+	require.NoError(t, err)
+	assert.NotZero(t, info.Mode()&os.ModeSymlink, "the link is still a link")
+	data, err := os.ReadFile(target)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"help_screens_seen": 3`)
 }

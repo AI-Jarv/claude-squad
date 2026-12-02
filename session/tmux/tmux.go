@@ -73,10 +73,12 @@ func toClaudeSquadTmuxName(str string) string {
 	return fmt.Sprintf("%s%s", TmuxPrefix, str)
 }
 
-// SessionName returns the tmux session name used for an instance title. Titles that
-// differ only in whitespace, or in "." versus "_", map to the same name.
+// SessionName returns the name tmux gives the session for an instance title, for
+// telling whether two titles would share a session. Titles that differ only in
+// whitespace, or in ".", ":" and "_", map to the same name: tmux itself replaces
+// both "." and ":" in a session name with "_".
 func SessionName(title string) string {
-	return toClaudeSquadTmuxName(title)
+	return strings.ReplaceAll(toClaudeSquadTmuxName(title), ":", "_")
 }
 
 // NewTmuxSession creates a new TmuxSession with the given name and program.

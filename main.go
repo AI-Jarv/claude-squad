@@ -148,7 +148,11 @@ command exits non-zero.`,
 			log.Initialize(false)
 			defer log.Close()
 
-			state := config.LoadState()
+			// Strict: a state file that cannot be read is a failure, not "no instances".
+			state, err := config.LoadStateStrict()
+			if err != nil {
+				return fmt.Errorf("failed to load state: %w", err)
+			}
 			storage, err := session.NewStorage(state)
 			if err != nil {
 				return fmt.Errorf("failed to initialize storage: %w", err)
@@ -238,9 +242,14 @@ command exits non-zero.`,
 			}
 
 			if len(recovered) > 0 {
-				missing, err := storage.UpdateInstancesData(recovered)
+				missing, replaced, err := storage.UpdateInstancesData(recovered)
 				if err != nil {
 					return fmt.Errorf("failed to save instances: %w", err)
+				}
+				// Deleted and created again under the same name by another writer: the
+				// session of that name now belongs to the new instance. Leave it alone.
+				for _, title := range replaced {
+					fmt.Printf("  ⚠ %s was replaced by another instance of that name during recovery; not touched\n", title)
 				}
 				// Deleted by another writer while it was being restarted: it stays deleted,
 				// so stop the session that was just started for it.

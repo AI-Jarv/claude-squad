@@ -89,7 +89,7 @@ func RunDaemon(cfg *config.Config) error {
 			data = append(data, instance.ToInstanceData())
 		}
 	}
-	if _, err := storage.UpdateInstancesData(data); err != nil {
+	if _, _, err := storage.UpdateInstancesData(data); err != nil {
 		log.ErrorLog.Printf("failed to save instances when terminating daemon: %v", err)
 	}
 	return nil

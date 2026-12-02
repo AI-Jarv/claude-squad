@@ -55,6 +55,8 @@ type home struct {
 
 	program string
 	autoYes bool
+	// quitSaveFailed is set when the save on quit has failed once.
+	quitSaveFailed bool
 
 	// storage is the interface for saving/loading data to/from the app's state
 	storage *session.Storage
@@ -365,7 +367,14 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *home) handleQuit() (tea.Model, tea.Cmd) {
 	if err := m.storage.SyncInstances(m.list.GetInstances()); err != nil {
-		return m, m.handleError(err)
+		// Show the error once. If the save can never succeed (a state file that
+		// cannot be parsed, say) the user must still be able to leave: a second
+		// quit goes ahead without saving.
+		if !m.quitSaveFailed {
+			m.quitSaveFailed = true
+			return m, m.handleError(fmt.Errorf("%w -- quit again to leave without saving", err))
+		}
+		log.ErrorLog.Printf("quitting without saving instances: %v", err)
 	}
 	return m, tea.Quit
 }
@@ -721,7 +730,7 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 			m.tabbedWindow.CleanupTerminalForInstance(selected.Title)
 
 			// Delete from storage first
-			if err := m.storage.DeleteInstance(selected.Title); err != nil {
+			if err := m.storage.DeleteInstanceData(selected.ToInstanceData()); err != nil {
 				return err
 			}
 

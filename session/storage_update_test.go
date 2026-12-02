@@ -16,7 +16,7 @@ func TestUpdateInstancesDataAgainstRealState(t *testing.T) {
 			InstanceData{Title: "c", Branch: "x/c", Status: Paused},
 		)
 
-		missing, err := s.UpdateInstancesData([]InstanceData{{Title: "b", Branch: "x/b", Status: Ready}})
+		missing, _, err := s.UpdateInstancesData([]InstanceData{{Title: "b", Branch: "x/b", Status: Ready}})
 		require.NoError(t, err)
 		assert.Empty(t, missing)
 
@@ -31,7 +31,7 @@ func TestUpdateInstancesDataAgainstRealState(t *testing.T) {
 		)
 
 		// recover passes only the instances it actually restarted.
-		missing, err := s.UpdateInstancesData([]InstanceData{{Title: "recovered", Status: Running}})
+		missing, _, err := s.UpdateInstancesData([]InstanceData{{Title: "recovered", Status: Running}})
 		require.NoError(t, err)
 		assert.Empty(t, missing)
 
@@ -45,7 +45,7 @@ func TestUpdateInstancesDataAgainstRealState(t *testing.T) {
 			InstanceData{Title: "theirs", Status: Running},
 		)
 
-		missing, err := s.UpdateInstancesData([]InstanceData{{Title: "mine", Status: Ready}})
+		missing, _, err := s.UpdateInstancesData([]InstanceData{{Title: "mine", Status: Ready}})
 		require.NoError(t, err)
 		assert.Empty(t, missing)
 
@@ -56,7 +56,7 @@ func TestUpdateInstancesDataAgainstRealState(t *testing.T) {
 		s := realStorage(t)
 		writeStateFileDirectly(t, InstanceData{Title: "a", Status: Running})
 
-		missing, err := s.UpdateInstancesData([]InstanceData{{Title: "a", Status: Ready}, {Title: "deleted", Status: Running}})
+		missing, _, err := s.UpdateInstancesData([]InstanceData{{Title: "a", Status: Ready}, {Title: "deleted", Status: Running}})
 		require.NoError(t, err)
 
 		assert.Equal(t, []string{"deleted"}, missing)
@@ -65,7 +65,7 @@ func TestUpdateInstancesDataAgainstRealState(t *testing.T) {
 
 	t.Run("empty state and no updates are not an error", func(t *testing.T) {
 		s := realStorage(t)
-		missing, err := s.UpdateInstancesData(nil)
+		missing, _, err := s.UpdateInstancesData(nil)
 		require.NoError(t, err)
 		assert.Empty(t, missing)
 		assert.Empty(t, titlesOnDisk(t))
