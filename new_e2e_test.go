@@ -62,11 +62,15 @@ func newWorld(t *testing.T, term string, termSet bool) *world {
 	}
 	root := t.TempDir()
 	w := &world{t: t, home: filepath.Join(root, "home"), repo: filepath.Join(root, "repo"), log: filepath.Join(root, "agent.log")}
-	for _, d := range []string{w.home, w.repo, filepath.Join(root, "tmux")} {
+	for _, d := range []string{w.home, w.repo} {
 		require.NoError(t, os.MkdirAll(d, 0o700))
 	}
+	// The tmux socket path has a length limit (about 100 bytes on macOS), which
+	// t.TempDir() can exceed: the socket gets a short folder of its own.
+	sockets, err := os.MkdirTemp("/tmp", "cs")
+	require.NoError(t, err)
 	t.Setenv("HOME", w.home)
-	t.Setenv("TMUX_TMPDIR", filepath.Join(root, "tmux"))
+	t.Setenv("TMUX_TMPDIR", sockets)
 	t.Setenv("TMUX", "")
 	if termSet {
 		t.Setenv("TERM", term)
@@ -78,6 +82,8 @@ func newWorld(t *testing.T, term string, termSet bool) *world {
 		kill := exec.Command("tmux", "kill-server")
 		kill.Env = os.Environ()
 		_ = kill.Run()
+		// Only after the server is killed, so its socket is not pulled from under it.
+		_ = os.RemoveAll(sockets)
 	})
 
 	git := func(args ...string) {
@@ -165,7 +171,7 @@ func TestNewCommandEndToEnd(t *testing.T) {
 			require.NoError(t, os.WriteFile(promptFile, []byte("line one\r\nline two\r\n"), 0o600))
 
 			out, errOut, leaked, code := w.run("--title", "lane-a", "--program", w.script(standInAgent),
-				"--prompt-file", promptFile, "--ready-timeout", "20", "--json")
+				"--prompt-file", promptFile, "--ready-timeout", "20", "--json", "--agent-kind", "codex")
 			require.Equal(t, 0, code, "stderr: %s", errOut)
 
 			// Item 4: standard output is the result and nothing else.
@@ -175,13 +181,65 @@ func TestNewCommandEndToEnd(t *testing.T) {
 			assert.Equal(t, "lane-a", res.Title)
 			assert.Equal(t, "claudesquad_lane-a", res.Session)
 			assert.Equal(t, 1, strings.Count(out, "\n"))
-			assert.Empty(t, errOut)
+			// The stand-in is no Claude, so the send can only be seen as a change of the
+			// screen, and the command says so on standard error.
+			assert.Contains(t, errOut, "unconfirmed")
 
 			// Item 2: one message, both lines, no trailing empty one.
 			assert.Equal(t, []string{"MSG[line one|line two]"}, w.messages())
 			assert.Contains(t, w.sessions(), "claudesquad_lane-a")
 		})
 	}
+
+	// Round 3, items 1 and 2: Claude's own screen is recognized, and the submission is
+	// seen from the agent saying it is working. The stand-in draws the idle screen of a
+	// real Claude and, once it has a message, "esc to interrupt".
+	t.Run("a Claude-shaped agent: ready from its input box, submission confirmed", func(t *testing.T) {
+		w := newWorld(t, "xterm-256color", true)
+		claudeLike := `#!/bin/bash
+LOG=__LOG__
+printf '\033[?2004h'
+rule=$(printf '─%.0s' $(seq 1 60))
+printf '%s\n❯ \n%s\n  ⏵⏵ accept edits on (shift+tab to cycle)\n' "$rule" "$rule"
+buf=""; inpaste=0
+while IFS= read -r line; do
+  line=${line//$'\r'/}
+  if [[ $line == *$'\033[200~'* ]]; then inpaste=1; line=${line//$'\033[200~'/}; fi
+  if (( inpaste )); then
+    if [[ $line == *$'\033[201~'* ]]; then
+      line=${line//$'\033[201~'/}; buf+="$line"; inpaste=0
+      echo "MSG[$buf]" >> "$LOG"; echo "esc to interrupt"; buf=""
+    else buf+="$line|"; fi
+  else
+    echo "MSG[$line]" >> "$LOG"; echo "esc to interrupt"
+  fi
+done
+`
+		_, errOut, _, code := w.run("--title", "cl", "--program", w.script(claudeLike), "--agent-kind", "claude",
+			"--prompt", "first line\nsecond line", "--ready-timeout", "20")
+		require.Equal(t, 0, code, errOut)
+		assert.Empty(t, errOut, "a confirmed send says nothing")
+		assert.Equal(t, []string{"MSG[first line|second line]"}, w.messages())
+	})
+
+	// Item 6: several lines to a program of unknown kind are refused before sending.
+	t.Run("several lines to an unknown kind are refused", func(t *testing.T) {
+		w := newWorld(t, "xterm-256color", true)
+		_, errOut, _, code := w.run("--title", "unk", "--program", w.script(standInAgent),
+			"--prompt", "one\ntwo", "--ready-timeout", "10")
+		assert.Equal(t, 2, code, errOut)
+		assert.Contains(t, errOut, "--agent-kind")
+		assert.Empty(t, w.messages())
+		assert.Contains(t, w.sessions(), "claudesquad_unk", "it was created")
+	})
+
+	// Item 8: a title that cannot be told apart in a tab-separated line.
+	t.Run("a title with a tab is refused before anything is made", func(t *testing.T) {
+		w := newWorld(t, "xterm-256color", true)
+		_, errOut, _, code := w.run("--title", "a\tb", "--program", w.script(standInAgent))
+		assert.Equal(t, 1, code, errOut)
+		assert.Empty(t, w.sessions())
+	})
 
 	t.Run("plain output, no prompt", func(t *testing.T) {
 		w := newWorld(t, "xterm-256color", true)

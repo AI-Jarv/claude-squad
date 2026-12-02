@@ -127,7 +127,7 @@ func TestWaitForCliReadyKnownCliDetectsReadyPrompt(t *testing.T) {
 			return nil
 		},
 		OutputFunc: func(cmd *exec.Cmd) ([]byte, error) {
-			return []byte("Claude Code\n❯ "), nil
+			return []byte(idleScreen("Claude Code")), nil
 		},
 	}
 
@@ -169,12 +169,12 @@ func TestWaitForCliReadyRequiresSettledPrompt(t *testing.T) {
 			defer mu.Unlock()
 			captures++
 			if captures <= 5 {
-				return []byte(fmt.Sprintf("SessionStart hook %d\n❯ ", captures)), nil
+				return []byte(idleScreen(fmt.Sprintf("SessionStart hook %d", captures))), nil
 			}
 			if firstSettled.IsZero() {
 				firstSettled = time.Now()
 			}
-			return []byte("Claude Code\n❯ "), nil
+			return []byte(idleScreen("Claude Code")), nil
 		},
 	}
 
@@ -211,7 +211,7 @@ func TestWaitForCliReadyResetsStability(t *testing.T) {
 			if calls > 4 && resumedAt.IsZero() {
 				resumedAt = time.Now()
 			}
-			return []byte("Claude Code\n❯ "), nil
+			return []byte(idleScreen("Claude Code")), nil
 		},
 	}
 
@@ -252,7 +252,7 @@ func TestWaitForCliReadyNeverAcceptsChangingOutput(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			frames++
-			return []byte(fmt.Sprintf("SessionStart hook %d\n❯ ", frames)), nil
+			return []byte(idleScreen(fmt.Sprintf("SessionStart hook %d", frames))), nil
 		},
 	}
 
@@ -268,7 +268,7 @@ func TestWaitForCliReadyCannotExceedDeadline(t *testing.T) {
 			cmdExec := cmd_test.MockCmdExec{
 				RunFunc: func(cmd *exec.Cmd) error { return nil },
 				OutputFunc: func(cmd *exec.Cmd) ([]byte, error) {
-					return []byte("Claude Code\n❯ "), nil
+					return []byte(idleScreen("Claude Code")), nil
 				},
 			}
 
@@ -288,8 +288,9 @@ func TestIsCliReadyKnownPrompts(t *testing.T) {
 		content string
 		want    bool
 	}{
-		{"claude prompt glyph", "claude", "Claude Code\n❯ ", true},
-		{"claude help hint", "claude", "Claude Code\n/help", true},
+		{"claude idle input box", "claude", idleScreen("Claude Code"), true},
+		{"claude bare glyph is not the input box", "claude", "Claude Code\n❯ ", false},
+		{"claude help hint alone is not ready", "claude", "Claude Code\n/help", false},
 		{"claude startup screen", "claude", "Claude Code is starting...\nLoading plugins", false},
 		{"aider prompt", "aider", "aider v0.50.0\n>", true},
 		{"gemini prompt", "gemini", "Gemini CLI\n>", true},

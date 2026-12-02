@@ -28,6 +28,9 @@ type fakeAgent struct {
 	kind       string
 	released   int
 	waitPanics bool
+	// unknownKind makes the agent report no kind; unconfirmed makes a send succeed
+	// without the agent showing that it took the text.
+	unknownKind, unconfirmed bool
 }
 
 func (f *fakeAgent) WaitReady(d time.Duration) tmux.ReadyState {
@@ -37,9 +40,15 @@ func (f *fakeAgent) WaitReady(d time.Duration) tmux.ReadyState {
 	}
 	return f.state
 }
-func (f *fakeAgent) SubmitPrompt(p string) error {
+func (f *fakeAgent) SubmitPrompt(p string) (bool, error) {
 	f.submitted = append(f.submitted, p)
-	return f.submitErr
+	return !f.unconfirmed, f.submitErr
+}
+func (f *fakeAgent) AgentKind() string {
+	if f.unknownKind {
+		return ""
+	}
+	return "claude"
 }
 func (f *fakeAgent) SetAgentKind(k string) { f.kind = k }
 func (f *fakeAgent) Release() error        { f.released++; return nil }
@@ -130,6 +139,35 @@ func TestNewExitCodes(t *testing.T) {
 	})
 }
 
+func TestNewUnconfirmedSendIsSaidOnStderr(t *testing.T) {
+	h := &harness{agent: &fakeAgent{state: tmux.Ready, unknownKind: true, unconfirmed: true}}
+	assert.Equal(t, 0, exitCode(runNew(withPrompt(opts(), "one line"), "/repo", h.deps())))
+	assert.Contains(t, h.errOut.String(), "unconfirmed")
+
+	h = &harness{agent: &fakeAgent{state: tmux.Ready}}
+	assert.Equal(t, 0, exitCode(runNew(withPrompt(opts(), "one line"), "/repo", h.deps())))
+	assert.Empty(t, h.errOut.String(), "a confirmed send says nothing")
+}
+
+// Several lines reach a program that has not asked for bracketed paste as several
+// messages: refused before anything is sent, and before the wait.
+func TestNewMultiLinePromptToUnknownKindIsRefused(t *testing.T) {
+	h := &harness{agent: &fakeAgent{state: tmux.Ready, unknownKind: true}}
+	err := runNew(withPrompt(opts(), "one\ntwo"), "/repo", h.deps())
+	assert.Equal(t, 2, exitCode(err))
+	assert.Contains(t, err.Error(), "--agent-kind")
+	assert.Contains(t, err.Error(), "nothing was sent")
+	assert.Empty(t, h.agent.submitted)
+	assert.Zero(t, h.agent.waited, "refused before waiting")
+	assert.NotEmpty(t, h.out.String(), "what was created is still printed")
+
+	// A trailing newline alone is not several lines; a known kind takes several.
+	h = &harness{agent: &fakeAgent{state: tmux.Ready, unknownKind: true}}
+	assert.Equal(t, 0, exitCode(runNew(withPrompt(opts(), "one\n"), "/repo", h.deps())))
+	h = &harness{agent: &fakeAgent{state: tmux.Ready}}
+	assert.Equal(t, 0, exitCode(runNew(withPrompt(opts(), "one\ntwo"), "/repo", h.deps())))
+}
+
 // A write error on standard output after creation is a warning, not exit 1.
 type brokenWriter struct{}
 
@@ -195,6 +233,9 @@ func TestNewArgumentHandling(t *testing.T) {
 	bad := map[string]newOptions{
 		"no title":         {readyTimeout: 30},
 		"blank title":      {title: "  ", readyTimeout: 30},
+		"title with tab":   {title: "a\tb", readyTimeout: 30},
+		"title with LF":    {title: "a\nb", readyTimeout: 30},
+		"title with CR":    {title: "a\rb", readyTimeout: 30},
 		"both prompts":     {title: "a", prompt: "x", promptSet: true, promptFile: file, promptFileSet: true, readyTimeout: 30},
 		"zero timeout":     {title: "a", readyTimeout: 0},
 		"negative timeout": {title: "a", readyTimeout: -1},

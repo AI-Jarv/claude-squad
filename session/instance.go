@@ -832,14 +832,23 @@ func (i *Instance) SetAgentKind(kind string) {
 // SubmitPrompt pastes a prompt into the agent as one piece of text, submits it once,
 // and checks that the screen changed. Unlike SendPrompt it does not report success on
 // bytes written alone; an error means the text may be in the input box.
-func (i *Instance) SubmitPrompt(prompt string) error {
+func (i *Instance) SubmitPrompt(prompt string) (confirmed bool, err error) {
 	if !i.started {
-		return fmt.Errorf("instance not started")
+		return false, fmt.Errorf("instance not started")
 	}
 	if i.tmuxSession == nil {
-		return fmt.Errorf("tmux session not initialized")
+		return false, fmt.Errorf("tmux session not initialized")
 	}
 	return i.tmuxSession.SubmitPrompt(prompt)
+}
+
+// AgentKind is the kind of agent the instance runs ("claude", "aider", "gemini",
+// "codex"), or "" if it is not known.
+func (i *Instance) AgentKind() string {
+	if i.tmuxSession == nil {
+		return ""
+	}
+	return i.tmuxSession.ProgramKind()
 }
 
 // SendPrompt sends a prompt to the tmux session

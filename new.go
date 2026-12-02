@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -68,8 +70,12 @@ type newOptions struct {
 // newAgent is the part of a started instance that `new` uses.
 type newAgent interface {
 	WaitReady(timeout time.Duration) tmux.ReadyState
-	SubmitPrompt(prompt string) error
+	// SubmitPrompt returns confirmed=true only when the agent itself showed it took the
+	// prompt (see tmux.SubmitPrompt); nil with false is the weaker "the screen changed".
+	SubmitPrompt(prompt string) (confirmed bool, err error)
 	SetAgentKind(kind string)
+	// AgentKind is the kind of agent ("claude", ...), or "" if unknown.
+	AgentKind() string
 	Release() error
 	Summary() newSummary
 }
@@ -123,6 +129,10 @@ func resolveProgram(cfg *config.Config, flag string) string {
 func (o newOptions) validate(readFile func(string) ([]byte, error)) (string, error) {
 	if strings.TrimSpace(o.title) == "" {
 		return "", errors.New("--title is required")
+	}
+	// The title is printed in a tab-separated line and read back by a script.
+	if strings.ContainsAny(o.title, "\t\r\n") {
+		return "", errors.New("--title cannot contain a tab or a line break")
 	}
 	if o.promptSet && o.promptFileSet {
 		return "", errors.New("--prompt and --prompt-file cannot be used together")
@@ -206,6 +216,14 @@ func runNew(o newOptions, path string, d newDeps) (err error) {
 		return nil
 	}
 
+	// A prompt of several lines goes in as one paste only to a program that has asked
+	// for bracketed paste. Otherwise each line would be a message of its own.
+	if agent.AgentKind() == "" && strings.ContainsAny(strings.TrimRight(prompt, "\r\n"), "\r\n") {
+		return &exitError{exitNotReady, fmt.Errorf(
+			"%s was created, but the prompt has several lines and the kind of agent is not known, "+
+				"so it could arrive as several messages: nothing was sent (pass --agent-kind claude or codex)", o.title)}
+	}
+
 	// Step 4: the dashboard's readiness wait, then one paste and one submission.
 	switch agent.WaitReady(time.Duration(o.readyTimeout) * time.Second) {
 	case tmux.Ready:
@@ -218,10 +236,14 @@ func runNew(o newOptions, path string, d newDeps) (err error) {
 		return &exitError{exitNotReady, fmt.Errorf(
 			"%s was created, but the agent was not ready within %ds: nothing was sent", o.title, o.readyTimeout)}
 	}
-	if err := agent.SubmitPrompt(prompt); err != nil {
+	confirmed, err := agent.SubmitPrompt(prompt)
+	if err != nil {
 		return &exitError{exitSendIncomplete, fmt.Errorf(
 			"%s was created, but sending the prompt failed or could not be confirmed (the text may be in the agent's input box; do not retry blindly): %w",
 			o.title, err)}
+	}
+	if !confirmed {
+		fmt.Fprintf(d.stderr, "note: the prompt was submitted to %s, but that is unconfirmed: the screen changed, and the kind of agent is not known well enough to see it took the text (pass --agent-kind)\n", o.title)
 	}
 	return nil
 }
@@ -275,6 +297,11 @@ Exit status:
 					err = &exitError{exitFailed, fmt.Errorf("internal error: %v", r)}
 				}
 			}()
+			// A closed standard output must not kill the command once the instance exists:
+			// the write fails with an error, which is only a warning (see runNew).
+			signal.Ignore(syscall.SIGPIPE)
+			defer signal.Reset(syscall.SIGPIPE)
+
 			fl := cmd.Flags()
 			o.promptSet = fl.Changed("prompt")
 			o.promptFileSet = fl.Changed("prompt-file")

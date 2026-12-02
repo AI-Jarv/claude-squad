@@ -381,43 +381,13 @@ func (t *TmuxSession) hasReadyPrompt(content string) bool {
 
 	switch t.programKind() {
 	case ProgramClaude:
-		// A dialog also draws the ❯ selector, but it is not the input box: whatever is
-		// typed into it answers the dialog.
-		if showsClaudeDialog(content) {
-			return false
-		}
-		// Claude shows ❯ prompt or /help text when ready
-		return strings.Contains(content, "❯") || strings.Contains(content, "/help")
+		return claudeReady(content)
 	case ProgramAider, ProgramGemini, ProgramCodex:
 		return strings.HasSuffix(trimmed, ">")
 	default:
 		// Unknown CLI: no specific check, rely on stability fallback in WaitForCliReady
 		return false
 	}
-}
-
-// claudeDialogs are texts of Claude Code's folder-trust, MCP-approval and first-run
-// screens. A screen showing one is not ready for a prompt. The list is what is known
-// to appear on them; none of these is ever answered from here.
-var claudeDialogs = []string{
-	"Do you trust the files in this folder?",
-	"Do you trust the contents of this directory?",
-	"Yes, I trust this folder",
-	"new MCP server",
-	"Choose the text style",
-	"Select login method",
-	"Do you want to use this API key?",
-	"Bypass Permissions mode",
-	"Press Enter to continue",
-}
-
-func showsClaudeDialog(content string) bool {
-	for _, d := range claudeDialogs {
-		if strings.Contains(content, d) {
-			return true
-		}
-	}
-	return false
 }
 
 // SetKind tells the session which program it runs ("claude", "aider", "gemini" or
@@ -427,26 +397,50 @@ func (t *TmuxSession) SetKind(kind string) {
 	t.kind = kind
 }
 
-// programKind is the kind of program the session runs: the one it was told (SetKind),
-// else the base name of the program word, as continueCommand reads it, so
-// `claude --model x` and `/usr/bin/claude` are claude. "" is a program of unknown kind.
-func (t *TmuxSession) programKind() string {
-	kind := t.kind
-	if kind == "" {
-		kind = filepath.Base(programWord(t.program))
-	}
+// ProgramKind is the kind of agent the session runs ("claude", "aider", "gemini",
+// "codex"), or "" if unknown. See programKind.
+func (t *TmuxSession) ProgramKind() string { return t.programKind() }
+
+func isKnownKind(kind string) bool {
 	switch kind {
 	case ProgramClaude, ProgramAider, ProgramGemini, ProgramCodex:
-		return kind
+		return true
+	}
+	return false
+}
+
+// programKind is the kind of program the session runs: the one it was told (SetKind),
+// else the first program word whose base name is a known kind, so `claude --model x`,
+// `/usr/bin/claude`, `env X=1 gemini`, `npx claude` and `caffeinate -i claude` are
+// recognized, and a launcher such as `pool-agent lane` or `my-claude-wrapper` is not.
+// "" is a program of unknown kind.
+func (t *TmuxSession) programKind() string {
+	if t.kind != "" {
+		if isKnownKind(t.kind) {
+			return t.kind
+		}
+		return ""
+	}
+	for _, f := range strings.Fields(t.program) {
+		if f == "env" || strings.HasPrefix(f, "-") {
+			continue
+		}
+		if eq := strings.IndexByte(f, '='); eq > 0 && !strings.ContainsAny(f[:eq], "/\"'") {
+			continue
+		}
+		if base := filepath.Base(f); isKnownKind(base) {
+			return base
+		}
 	}
 	return ""
 }
 
-// cliHasReadyDetection reports whether IsCliReady can detect the ready state of the
-// configured program. CLIs without a known ready pattern rely on the content
-// stability fallback in WaitForCliReady.
+// cliHasReadyDetection reports whether WaitReady insists on a ready screen. Only
+// Claude's is exact (see claudeReady). The `>` tests of the other kinds are not known
+// to match their real screens, so for them a screen that has settled is ready whether
+// or not it ends in `>`, as for an unknown program.
 func (t *TmuxSession) cliHasReadyDetection() bool {
-	return t.programKind() != ""
+	return t.programKind() == ProgramClaude
 }
 
 // WaitForCliReady polls until the CLI is ready for input or the timeout expires.
@@ -472,6 +466,16 @@ const (
 	SessionGone
 )
 
+// notReady is the outcome of a wait that ran out of time: one last look at whether the
+// session is still there, so that a program that ended during the final poll is not
+// reported as one that was merely slow.
+func (t *TmuxSession) notReady() ReadyState {
+	if !t.DoesSessionExist() {
+		return SessionGone
+	}
+	return NotReady
+}
+
 // WaitReady is WaitForCliReady that tells a timeout from a session that has ended.
 func (t *TmuxSession) WaitReady(timeout time.Duration) ReadyState {
 	if timeout <= 0 {
@@ -493,7 +497,7 @@ func (t *TmuxSession) WaitReady(timeout time.Duration) ReadyState {
 	for {
 		if !time.Now().Before(deadline) {
 			log.InfoLog.Printf("WaitForCliReady: timed out after %v for %s", timeout, t.program)
-			return NotReady
+			return t.notReady()
 		}
 
 		content, err := t.CapturePaneContent()
@@ -517,7 +521,7 @@ func (t *TmuxSession) WaitReady(timeout time.Duration) ReadyState {
 				return Ready
 			}
 			log.InfoLog.Printf("WaitForCliReady: timed out after %v for %s", timeout, t.program)
-			return NotReady
+			return t.notReady()
 		}
 
 		sleep := interval
@@ -556,52 +560,109 @@ var (
 	// pasteSettle is how long the program gets to take in the pasted text before Enter
 	// (see Instance.SendPrompt: Claude Code drops an Enter that arrives too early).
 	pasteSettle = 500 * time.Millisecond
-	// submitConfirmWait is how long the screen has to change after Enter.
+	// pasteSettleMax bounds that wait, for a screen that never stops changing.
+	pasteSettleMax = 5 * time.Second
+	// submitConfirmWait is how long the submission has to show after Enter.
 	submitConfirmWait = 3 * time.Second
 )
 
 // SubmitPrompt delivers text as one paste (tmux load-buffer, then paste-buffer -p,
-// which is a bracketed paste when the program asked for one), presses Enter once, and
-// waits for the screen to change. It returns nil only when it did. An error after the
-// paste means the text may be in the input box.
-func (t *TmuxSession) SubmitPrompt(text string) error {
+// which is a bracketed paste when the program asked for one), waits for the screen to
+// settle, presses Enter once, and looks for the submission. It returns nil only when
+// it saw it. For Claude that is something only a submission produces: the input box no
+// longer holds the text, or "esc to interrupt" appears; confirmed is then true. For any
+// other kind it is a change of the screen, which any output would cause, and confirmed
+// is false: the caller should say so. An error after the paste means the text may be in
+// the input box.
+func (t *TmuxSession) SubmitPrompt(text string) (confirmed bool, err error) {
 	text = normalizePrompt(text)
 	if strings.TrimSpace(text) == "" {
-		return errors.New("prompt is empty")
+		return false, errors.New("prompt is empty")
 	}
 	buffer := fmt.Sprintf("%s-%d-%d", t.sanitizedName, os.Getpid(), time.Now().UnixNano())
 
 	load := exec.Command("tmux", "load-buffer", "-b", buffer, "-")
 	load.Stdin = strings.NewReader(text)
 	if err := t.runWithMessage(load); err != nil {
-		return fmt.Errorf("error loading the prompt into a tmux buffer (nothing was pasted): %w", err)
+		return false, fmt.Errorf("error loading the prompt into a tmux buffer (nothing was pasted): %w", err)
 	}
 	// -d removes the buffer once pasted; if the paste fails, remove it here.
 	paste := exec.Command("tmux", "paste-buffer", "-p", "-d", "-b", buffer, "-t", t.exactTarget()+":")
 	if err := t.runWithMessage(paste); err != nil {
 		_ = t.cmdExec.Run(exec.Command("tmux", "delete-buffer", "-b", buffer))
-		return fmt.Errorf("error pasting the prompt: %w", err)
+		return false, fmt.Errorf("error pasting the prompt: %w", err)
 	}
 
-	time.Sleep(pasteSettle)
-	pasted, err := t.CapturePaneContent()
+	// Let the program take the paste in: the screen must stop changing (for at least
+	// pasteSettle, at most pasteSettleMax) before it is taken as the baseline and Enter
+	// is pressed. Claude Code drops an Enter that arrives while it is still drawing.
+	pasted, err := t.settledScreen()
 	if err != nil {
-		return fmt.Errorf("prompt pasted, but the screen could not be read: %w", err)
+		return false, fmt.Errorf("prompt pasted, but the screen could not be read: %w", err)
 	}
+	pastedScreen := stripANSI(pasted)
+	snippet := promptSnippet(text)
+	claude := t.programKind() == ProgramClaude
+	// For Claude, the submission is read from the input box, which needs the pasted
+	// text to have been seen in it first.
+	seenInBox := false
+	if claude {
+		seenInBox, _ = claudeBoxHolds(pastedScreen, snippet)
+	}
+	wasBusy := claudeBusy(pastedScreen)
+
 	if err := t.runWithMessage(exec.Command("tmux", "send-keys", "-t", t.exactTarget()+":", "Enter")); err != nil {
-		return fmt.Errorf("prompt pasted, but Enter could not be sent: %w", err)
+		return false, fmt.Errorf("prompt pasted, but Enter could not be sent: %w", err)
 	}
 
 	deadline := time.Now().Add(submitConfirmWait)
 	for {
 		content, err := t.CapturePaneContent()
-		if err == nil && content != pasted {
-			return nil
+		if err == nil {
+			if claude {
+				screen := stripANSI(content)
+				holds, boxFound := claudeBoxHolds(screen, snippet)
+				// Only submission produces these: the box no longer holds the text
+				// that was in it, or the program says it is working (when it was not
+				// before).
+				if (seenInBox && boxFound && !holds) || (!wasBusy && claudeBusy(screen)) {
+					return true, nil
+				}
+			} else if content != pasted {
+				// Any change at all: weaker, and the caller is told so.
+				return false, nil
+			}
 		}
 		if !time.Now().Before(deadline) {
-			return errors.New("prompt pasted and Enter sent, but the screen did not change: it is not known that the agent took it")
+			if claude {
+				return false, errors.New("prompt pasted and Enter sent, but the input box still holds it and the agent does not say it is working: it is not known that the agent took it")
+			}
+			return false, errors.New("prompt pasted and Enter sent, but the screen did not change: it is not known that the agent took it")
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// settledScreen waits until the pane has not changed for pasteSettle, and returns it;
+// after pasteSettleMax it returns the latest screen as it is.
+func (t *TmuxSession) settledScreen() (string, error) {
+	deadline := time.Now().Add(pasteSettleMax)
+	var (
+		prev  string
+		since time.Time
+	)
+	for {
+		content, err := t.CapturePaneContent()
+		if err != nil {
+			return "", err
+		}
+		if since.IsZero() || content != prev {
+			prev, since = content, time.Now()
+		}
+		if time.Since(since) >= pasteSettle || !time.Now().Before(deadline) {
+			return content, nil
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 
