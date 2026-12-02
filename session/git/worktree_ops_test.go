@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -323,6 +324,27 @@ func TestUndo_ALockedRegistrationLeftAfterPruneIsReported(t *testing.T) {
 	}
 }
 
+// failWorktreeList puts a `git` first on PATH that behaves as git does except that
+// `git worktree list` fails, so that git's registry cannot be read while everything
+// else, prune and remove included, works.
+func failWorktreeList(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a shell script shim")
+	}
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not found")
+	}
+	dir := t.TempDir()
+	// The calls are `git -C <path> worktree list ...`.
+	shim := "#!/bin/sh\nif [ \"$3\" = worktree ] && [ \"$4\" = list ]; then echo 'shim: cannot read the registry' >&2; exit 1; fi\nexec " + real + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
 // When git's registry cannot be read, the removal of the path is unverified, and the
 // error says so rather than reporting it gone.
 func TestPruneAndVerify_ReportsAnUnreadableRegistry(t *testing.T) {
@@ -331,12 +353,51 @@ func TestPruneAndVerify_ReportsAnUnreadableRegistry(t *testing.T) {
 	if err := g.pruneAndVerify(); err != nil {
 		t.Fatalf("pruneAndVerify() on a clean repo error = %v", err)
 	}
-	g.repoPath = filepath.Join(worktreeDir, "no-such-repo")
-	if err := g.pruneAndVerify(); err == nil {
-		t.Fatal("pruneAndVerify() = nil with an unreadable repository")
+
+	failWorktreeList(t)
+	err := g.pruneAndVerify()
+	if err == nil {
+		t.Fatal("pruneAndVerify() = nil, but the registry could not be read")
 	}
-	if _, err := g.isRegistered(); err == nil {
-		t.Fatal("isRegistered() must report that it could not look")
+	// It got past the prune and failed at the check, which is the code under test.
+	if !strings.Contains(err.Error(), "unverified") || !strings.Contains(err.Error(), g.worktreePath) ||
+		strings.Contains(err.Error(), "failed to prune") {
+		t.Fatalf("pruneAndVerify() error = %v, want the removal named as unverified", err)
+	}
+}
+
+// A directory that git's list cannot be asked about is not deleted: it may be a
+// registered worktree. The error names it as unverified.
+func TestUndoWorktree_KeepsADirectoryItCannotVerify(t *testing.T) {
+	repoPath, worktreeDir := newTestRepo(t)
+	dir := filepath.Join(worktreeDir, "not-a-worktree")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	g := &GitWorktree{repoPath: repoPath, worktreePath: dir, branchName: "x", madeWorktree: true}
+
+	failWorktreeList(t)
+	err := g.undoWorktree()
+	if err == nil || !strings.Contains(err.Error(), "unverified") {
+		t.Fatalf("undoWorktree() error = %v, want the directory named as unverified", err)
+	}
+	if _, statErr := os.Stat(dir); statErr != nil {
+		t.Fatalf("the directory was removed although it could not be verified: %v", statErr)
+	}
+	if !g.madeWorktree {
+		t.Fatal("madeWorktree was cleared although the worktree was not removed")
+	}
+}
+
+// After a failed add, an unreadable registry is no reason to say nothing was made.
+func TestAddFailed_ReportsAnUnreadableRegistry(t *testing.T) {
+	repoPath, worktreeDir := newTestRepo(t)
+	g := &GitWorktree{repoPath: repoPath, worktreePath: filepath.Join(worktreeDir, "gone"), branchName: "x"}
+
+	failWorktreeList(t)
+	err := g.addFailed(errors.New("add failed"))
+	if err == nil || !strings.Contains(err.Error(), "add failed") || !strings.Contains(err.Error(), "unverified") {
+		t.Fatalf("addFailed() error = %v, want the original error and the path as unverified", err)
 	}
 }
 
