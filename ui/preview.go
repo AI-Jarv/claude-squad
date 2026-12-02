@@ -85,6 +85,12 @@ func (p *PreviewPane) enterScrollMode(instance *session.Instance) error {
 		return err
 	}
 	p.viewport.SetContent(strings.TrimRight(content, "\n"))
+	// With no history above the screen there is nothing to scroll to: stay live
+	// instead of freezing the pane on what it already shows.
+	if p.viewport.TotalLineCount() <= p.viewport.Height {
+		p.leaveScrollMode()
+		return nil
+	}
 	p.viewport.GotoBottom()
 	p.isScrolling = true
 	p.scrollInstance = instance

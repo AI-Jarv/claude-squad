@@ -82,4 +82,8 @@ func TestDetachStopsTheAttachGoroutinesBeforeRestoring(t *testing.T) {
 	require.Error(t, err, "the attached pty is closed")
 	_, err = session.ptmx.Stat()
 	require.NoError(t, err, "the restored pty is open")
+
+	// Attach sent a resize event, and its debounce timer fires 50 ms later, after
+	// Detach has cleared t.ctx. It must not touch it (it once did, and panicked).
+	time.Sleep(150 * time.Millisecond)
 }

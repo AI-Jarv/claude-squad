@@ -64,6 +64,19 @@ func TestScrollDownFromLiveDoesNotEnterScrollMode(t *testing.T) {
 	require.Contains(t, p.String(), "live")
 }
 
+// With no history above the screen, a wheel turned up has nothing to show: the pane
+// stays live rather than freezing on what it already displays.
+func TestScrollUpWithoutScrollbackStaysLive(t *testing.T) {
+	inst := previewInstance(t, "live\n", numbered(5))
+	p := NewPreviewPane()
+	p.SetSize(80, 20)
+	require.NoError(t, p.UpdateContent(inst))
+
+	require.NoError(t, p.ScrollUp(inst))
+	require.False(t, p.IsScrolling())
+	require.Contains(t, p.String(), "live")
+}
+
 func TestScrollUpThenDownToBottomExitsScrollMode(t *testing.T) {
 	inst := previewInstance(t, "live\n", numbered(100))
 	p := NewPreviewPane()

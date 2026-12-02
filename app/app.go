@@ -20,6 +20,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/mattn/go-runewidth"
+	"golang.org/x/term"
 )
 
 const GlobalInstanceLimit = 10
@@ -885,6 +886,11 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 // real terminal, so put them back to the sizes of the panes, and show the instance live.
 func (m *home) afterAttach() {
 	m.state = stateDefault
+	// The terminal may have been resized during the attach: ask it, and use the last
+	// reported size only when it cannot be asked (as under test).
+	if w, h, err := term.GetSize(int(os.Stdout.Fd())); err == nil && w > 0 && h > 0 {
+		m.lastWindowSize = tea.WindowSizeMsg{Width: w, Height: h}
+	}
 	if m.lastWindowSize.Width > 0 && m.lastWindowSize.Height > 0 {
 		m.updateHandleWindowSizeEvent(m.lastWindowSize)
 	}
