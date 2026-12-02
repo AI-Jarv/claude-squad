@@ -300,6 +300,46 @@ func TestUndo_WhenTheWorktreeIsAlreadyGone(t *testing.T) {
 	}
 }
 
+// A prune that succeeds leaves the record of a locked worktree whose directory is
+// gone. Undo must say it is still there, not report success.
+func TestUndo_ALockedRegistrationLeftAfterPruneIsReported(t *testing.T) {
+	repoPath, worktreeDir := newTestRepo(t)
+
+	g := &GitWorktree{repoPath: repoPath, worktreePath: filepath.Join(worktreeDir, "locked"), branchName: "locked"}
+	if err := g.SetupNew(); err != nil {
+		t.Fatalf("SetupNew() error = %v", err)
+	}
+	mustRunGit(t, repoPath, "worktree", "lock", g.worktreePath)
+	if err := os.RemoveAll(g.worktreePath); err != nil {
+		t.Fatalf("remove worktree directory: %v", err)
+	}
+
+	err := g.Undo()
+	if err == nil {
+		t.Fatal("Undo() = nil, but git still lists the locked worktree")
+	}
+	if !strings.Contains(err.Error(), "still lists") || !strings.Contains(err.Error(), g.worktreePath) {
+		t.Fatalf("Undo() error = %v, want it to name the worktree git still lists", err)
+	}
+}
+
+// When git's registry cannot be read, the removal of the path is unverified, and the
+// error says so rather than reporting it gone.
+func TestPruneAndVerify_ReportsAnUnreadableRegistry(t *testing.T) {
+	repoPath, worktreeDir := newTestRepo(t)
+	g := &GitWorktree{repoPath: repoPath, worktreePath: filepath.Join(worktreeDir, "x"), branchName: "x"}
+	if err := g.pruneAndVerify(); err != nil {
+		t.Fatalf("pruneAndVerify() on a clean repo error = %v", err)
+	}
+	g.repoPath = filepath.Join(worktreeDir, "no-such-repo")
+	if err := g.pruneAndVerify(); err == nil {
+		t.Fatal("pruneAndVerify() = nil with an unreadable repository")
+	}
+	if _, err := g.isRegistered(); err == nil {
+		t.Fatal("isRegistered() must report that it could not look")
+	}
+}
+
 // A new instance has made nothing yet, so whatever is at its planned path is not its
 // own: Setup refuses it and removes nothing, and Undo has nothing to undo.
 func TestSetupNew_RefusesAnOccupiedPath(t *testing.T) {
