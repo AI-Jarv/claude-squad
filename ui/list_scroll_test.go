@@ -185,6 +185,41 @@ func TestListAgentsStayTwoRowsWithVeryLongTitles(t *testing.T) {
 	}
 }
 
+// An empty list is never "overflowing", whatever its height: with a height under the
+// header's four rows the arithmetic went negative and reported one agent that is not
+// there.
+func TestEmptyListNeverOverflows(t *testing.T) {
+	for h := 0; h <= 8; h++ {
+		l := newTestList()
+		l.SetSize(100, h)
+		n, overflow := l.capacity()
+		require.False(t, overflow, "height %d", h)
+		require.Equal(t, 0, n, "height %d", h)
+		require.NotContains(t, l.String(), "more", "height %d", h)
+	}
+}
+
+// A title is cut to the room there is, ellipsis included, and dropped when there is
+// none: in a very narrow list it used to be left whole.
+func TestListTitleIsCutToTheWidth(t *testing.T) {
+	long := strings.Repeat("w", 90)
+	// The list is 90% of its width, less 3, the number prefix (4) and 1.
+	for _, tc := range []struct{ width, ws int }{
+		{8, 0},   // no room at all
+		{12, 2},  // two cells: no room for an ellipsis
+		{20, 7},  // 10 cells: 7 and "..."
+		{40, 25}, // 28 cells: 25 and "..."
+	} {
+		l := newTestList(long)
+		l.SetSize(tc.width, 30)
+		out := l.String()
+		require.Equal(t, tc.ws, strings.Count(out, "w"), "width %d", tc.width)
+		if tc.ws >= 3 {
+			require.Contains(t, out, strings.Repeat("w", tc.ws)+"...", "width %d", tc.width)
+		}
+	}
+}
+
 func TestListWithFewRowsStillShowsTheSelection(t *testing.T) {
 	l := sizedList(10, 6) // no room for the lines above the list: one agent at least
 	l.SetSelectedInstance(7)

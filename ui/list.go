@@ -101,7 +101,7 @@ func (l *List) SetSize(width, height int) {
 // An overflowing list keeps two rows for the "more" lines above and below.
 func (l *List) capacity() (n int, overflow bool) {
 	rows := l.height - listHeaderRows
-	if l.height <= 0 || len(l.items)*rowsPerItem <= rows {
+	if l.height <= 0 || len(l.items) == 0 || len(l.items)*rowsPerItem <= rows {
 		return len(l.items), false
 	}
 	n = (rows - 2) / rowsPerItem
@@ -192,8 +192,17 @@ func (r *InstanceRenderer) Render(i *session.Instance, idx int, selected bool, h
 	// Cut the title if it's too long
 	titleText := i.Title
 	widthAvail := r.width - 3 - runewidth.StringWidth(prefix) - 1
-	if widthAvail > 0 && runewidth.StringWidth(titleText) > widthAvail {
-		titleText = runewidth.Truncate(titleText, widthAvail-3, "...")
+	switch {
+	case widthAvail <= 0:
+		// No room for a title at all in a list this narrow.
+		titleText = ""
+	case runewidth.StringWidth(titleText) > widthAvail:
+		// Truncate counts the ellipsis in the width it is given.
+		tail := "..."
+		if widthAvail < 3 {
+			tail = ""
+		}
+		titleText = runewidth.Truncate(titleText, widthAvail, tail)
 	}
 	title := titleS.Render(lipgloss.JoinHorizontal(
 		lipgloss.Left,
