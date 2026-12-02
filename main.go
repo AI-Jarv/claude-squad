@@ -305,6 +305,7 @@ func init() {
 	rootCmd.AddCommand(versionCmd)
 	rootCmd.AddCommand(resetCmd)
 	rootCmd.AddCommand(recoverCmd)
+	rootCmd.AddCommand(newCmd)
 }
 
 func main() {
@@ -313,8 +314,9 @@ func main() {
 	rootCmd.Use = binName
 
 	if err := rootCmd.Execute(); err != nil {
-		fmt.Println(err)
-		// Exit non-zero so a script (a lane supervisor) can tell a failed command from a good one.
-		os.Exit(1)
+		// Errors go to standard error. The exit status is the command's own when it has
+		// one (see `new`), else 1, so a script can tell a failed command from a good one.
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(exitCode(err))
 	}
 }
