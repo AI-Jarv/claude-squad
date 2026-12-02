@@ -23,6 +23,15 @@ import (
 	"golang.org/x/term"
 )
 
+// withLimitHint adds the way out to a refusal at the limit that came from the stored
+// list (another process took the last slot while this one was starting an instance).
+func (m *home) withLimitHint(err error) error {
+	if errors.Is(err, session.ErrInstanceLimit) {
+		return fmt.Errorf("%w (the instance_limit setting in config.json)", err)
+	}
+	return err
+}
+
 // checkInstanceLimit returns an error naming the setting when the list is full.
 func (m *home) checkInstanceLimit() error {
 	limit := m.appConfig.GetInstanceLimit()
@@ -233,7 +242,7 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			// Start failed — remove the instance from the list and show the error.
 			m.list.Kill()
-			return m, tea.Batch(tea.WindowSize(), m.instanceChanged(), m.handleError(msg.err))
+			return m, tea.Batch(tea.WindowSize(), m.instanceChanged(), m.handleError(m.withLimitHint(msg.err)))
 		}
 
 		// Save after successful start.
@@ -323,7 +332,7 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		if msg.err != nil {
 			m.list.KillInstance(msg.instance)
-			return m, tea.Batch(m.handleError(msg.err), m.instanceChanged())
+			return m, tea.Batch(m.handleError(m.withLimitHint(msg.err)), m.instanceChanged())
 		}
 
 		// Save after successful start
