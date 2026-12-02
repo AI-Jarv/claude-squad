@@ -49,6 +49,13 @@ type TmuxSession struct {
 	// created is true while a session this process made with new-session has not been
 	// killed by it. A failed creation undoes only such a session.
 	created bool
+	// sessionID is the id new-session printed for the session this process made
+	// ("$3"), or "" if it printed none. A name can be taken again by another session;
+	// an id is not reused while the server runs, so undoing a creation kills by id only.
+	sessionID string
+	// attachCmd is the `tmux attach-session` client running in ptmx, kept so that
+	// Release can wait for it.
+	attachCmd *exec.Cmd
 
 	// Initialized by Attach
 	// Deinitilaized by Detach
@@ -157,41 +164,88 @@ func (t *TmuxSession) Created() bool {
 	return t.created
 }
 
+var sessionIDRegex = regexp.MustCompile(`^\$[0-9]+$`)
+
+// sessionIDFormat makes new-session print the id of the session it made.
+const sessionIDFormat = "#{session_id}"
+
+// CloseCreated undoes a creation: it lets go of the session and kills it only if this
+// process made it, and only by the id tmux gave it then. It never kills by name: by
+// the time a creation is undone the name may belong to another session, made after
+// ours was killed by someone else. With no id it kills nothing and says so.
+func (t *TmuxSession) CloseCreated() error {
+	_ = t.Release()
+	if !t.created {
+		return nil
+	}
+	if t.sessionID == "" {
+		return fmt.Errorf("tmux session %s: not killed, because its id is not known; it may still be running", t.sanitizedName)
+	}
+	if err := t.cmdExec.Run(exec.Command("tmux", "kill-session", "-t", t.sessionID)); err != nil {
+		// A session that is already gone (its program exited, or another writer
+		// killed it) cannot be killed, and is not left behind.
+		if t.cmdExec.Run(exec.Command("tmux", "has-session", "-t", t.sessionID)) == nil {
+			return fmt.Errorf("tmux session %s (id %s): %w", t.sanitizedName, t.sessionID, err)
+		}
+	}
+	t.created = false
+	return nil
+}
+
 func (t *TmuxSession) start(workDir string, command string) error {
 	// Check if the session already exists
 	if t.DoesSessionExist() {
 		return fmt.Errorf("tmux session already exists: %s", t.sanitizedName)
 	}
 
-	// Create a new detached tmux session and start the program in it
-	cmd := exec.Command("tmux", "new-session", "-d", "-s", t.sanitizedName, "-c", workDir, command)
+	// Create a new detached tmux session and start the program in it. new-session
+	// prints the id of the session it made (-P -F): asking for the id by name
+	// afterwards would give the id of whichever session then holds the name.
+	cmd := exec.Command("tmux", "new-session", "-d", "-s", t.sanitizedName, "-c", workDir, "-P", "-F", sessionIDFormat, command)
+	// The pty factory leaves a stream that is already set, so this is read through
+	// a pipe that Wait drains, not from the pty.
+	var printed bytes.Buffer
+	cmd.Stdout = &printed
 
 	ptmx, err := t.ptyFactory.Start(cmd)
 	if err != nil {
 		// tmux never ran, so a session of this name is not ours: it is not killed.
 		return fmt.Errorf("error starting tmux session: %w", err)
 	}
+	// The pty new-session ran in is of no use after it, on any return.
+	defer ptmx.Close()
 	// new-session exits non-zero when it made no session, as when another creator
 	// took the name after the check above. Stop here: the session of this name is
 	// then not ours to configure, attach to or kill. (A test factory does not start
 	// the command, and there is nothing to wait for.)
 	if cmd.Process != nil {
 		if waitErr := cmd.Wait(); waitErr != nil {
-			ptmx.Close()
 			return fmt.Errorf("error starting tmux session %s: %w", t.sanitizedName, waitErr)
 		}
+	}
+	// With the id, the wait below is for this session and no other. Without it the
+	// name is all there is to wait for, and the undo kills nothing (CloseCreated).
+	id := strings.TrimSpace(printed.String())
+	exists := t.DoesSessionExist
+	if sessionIDRegex.MatchString(id) {
+		exists = func() bool {
+			return t.cmdExec.Run(exec.Command("tmux", "has-session", "-t", id)) == nil
+		}
+	} else {
+		log.WarningLog.Printf("tmux did not print the id of new session %s (got %q)", t.sanitizedName, id)
+		id = ""
 	}
 
 	// Poll for session existence with exponential backoff
 	timeout := time.After(2 * time.Second)
 	sleepDuration := 5 * time.Millisecond
-	for !t.DoesSessionExist() {
+	for !exists() {
 		select {
 		case <-timeout:
-			if cleanupErr := t.Close(); cleanupErr != nil {
-				err = fmt.Errorf("%v (cleanup error: %v)", err, cleanupErr)
-			}
-			return fmt.Errorf("timed out waiting for tmux session %s: %v", t.sanitizedName, err)
+			// The session was not seen, so there is nothing to kill: with an id it
+			// is gone, and without one a session that turns up under the name later
+			// may be someone else's.
+			return fmt.Errorf("timed out waiting for tmux session %s (nothing was killed: if it appears later, it is left running)", t.sanitizedName)
 		default:
 			time.Sleep(sleepDuration)
 			// Exponential backoff up to 50ms max
@@ -200,8 +254,8 @@ func (t *TmuxSession) start(workDir string, command string) error {
 			}
 		}
 	}
-	ptmx.Close()
 	t.created = true
+	t.sessionID = id
 
 	// Set history limit to enable scrollback (default is 2000, we'll use 10000 for more history)
 	historyCmd := exec.Command("tmux", "set-option", "-t", t.exactTarget()+":", "history-limit", "10000")
@@ -217,7 +271,7 @@ func (t *TmuxSession) start(workDir string, command string) error {
 
 	err = t.Restore()
 	if err != nil {
-		if cleanupErr := t.Close(); cleanupErr != nil {
+		if cleanupErr := t.CloseCreated(); cleanupErr != nil {
 			err = fmt.Errorf("%v (cleanup error: %v)", err, cleanupErr)
 		}
 		return fmt.Errorf("error restoring tmux session: %w", err)
@@ -369,11 +423,13 @@ func (t *TmuxSession) Restore() error {
 		return ErrSessionNotFound
 	}
 
-	ptmx, err := t.ptyFactory.Start(exec.Command("tmux", "attach-session", "-t", t.exactTarget()))
+	attachCmd := exec.Command("tmux", "attach-session", "-t", t.exactTarget())
+	ptmx, err := t.ptyFactory.Start(attachCmd)
 	if err != nil {
 		return fmt.Errorf("error opening PTY: %w", err)
 	}
 	t.ptmx = ptmx
+	t.attachCmd = attachCmd
 	t.monitor = newStatusMonitor()
 	return nil
 }
@@ -600,16 +656,48 @@ func (t *TmuxSession) Detach() {
 // Release closes this process's connection to the session (the pty running
 // `tmux attach-session`) and leaves the session, and the program in it, running. It
 // is for a caller that creates a session and then exits; Close would kill the session.
+// It waits for the attach client to exit, so that none is left a zombie.
 func (t *TmuxSession) Release() error {
 	if t.ptmx == nil {
 		return nil
 	}
 	err := t.ptmx.Close()
 	t.ptmx = nil
+	reapAttach(t.attachCmd)
+	t.attachCmd = nil
 	if err != nil {
 		return fmt.Errorf("error closing PTY: %w", err)
 	}
 	return nil
+}
+
+// attachReapWait is how long Release waits for the attach client to exit.
+var attachReapWait = 2 * time.Second
+
+// reapAttach waits for an attach client whose pty has been closed. The client exits
+// on that hangup; one that has not after attachReapWait is killed, which ends the
+// client and not the session, and is given as long again. (A test factory does not
+// start the command, and there is nothing to wait for.)
+func reapAttach(attachCmd *exec.Cmd) {
+	if attachCmd == nil || attachCmd.Process == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = attachCmd.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return
+	case <-time.After(attachReapWait):
+	}
+	_ = attachCmd.Process.Kill()
+	select {
+	case <-done:
+	case <-time.After(attachReapWait):
+		log.WarningLog.Printf("tmux attach client %d did not exit", attachCmd.Process.Pid)
+	}
 }
 
 // Close terminates the tmux session and cleans up resources
@@ -712,7 +800,8 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 
 	for _, match := range matches {
 		log.InfoLog.Printf("cleaning up session: %s", match)
-		if err := cmdExec.Run(exec.Command("tmux", "kill-session", "-t", match)); err != nil {
+		// An exact target: a plain name also matches a session it is a prefix of.
+		if err := cmdExec.Run(exec.Command("tmux", "kill-session", "-t", "="+match)); err != nil {
 			return fmt.Errorf("failed to kill tmux session %s: %v", match, err)
 		}
 	}

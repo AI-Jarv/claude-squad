@@ -24,13 +24,9 @@ func RunDaemon(cfg *config.Config) error {
 		return fmt.Errorf("failed to initialize storage: %w", err)
 	}
 
-	instances, err := storage.LoadInstances()
+	instances, err := loadInstances(storage)
 	if err != nil {
-		return fmt.Errorf("failed to load instacnes: %w", err)
-	}
-	for _, instance := range instances {
-		// Assume AutoYes is true if the daemon is running.
-		instance.AutoYes = true
+		return err
 	}
 
 	pollInterval := time.Duration(cfg.DaemonPollInterval) * time.Millisecond
@@ -81,18 +77,56 @@ func RunDaemon(cfg *config.Config) error {
 	close(stopCh)
 	wg.Wait()
 
-	// Update only the instances the daemon loaded. Its list is as old as its start:
-	// saving it whole would erase instances created since, and re-add deleted ones.
+	if err := saveInstances(storage, instances); err != nil {
+		log.ErrorLog.Printf("failed to save instances when terminating daemon: %v", err)
+	}
+	return nil
+}
+
+// loadInstances loads the instances the daemon serves: the stored list, without
+// the entries still being created.
+func loadInstances(storage *session.Storage) ([]*session.Instance, error) {
+	instances, err := storage.LoadInstances()
+	if err != nil {
+		return nil, fmt.Errorf("failed to load instacnes: %w", err)
+	}
+	instances = withoutReservations(instances)
+	for _, instance := range instances {
+		// Assume AutoYes is true if the daemon is running.
+		instance.AutoYes = true
+	}
+	return instances, nil
+}
+
+// saveInstances updates only the instances the daemon loaded. Its list is as old as
+// its start: saving it whole would erase instances created since, and re-add
+// deleted ones.
+func saveInstances(storage *session.Storage, instances []*session.Instance) error {
 	data := make([]session.InstanceData, 0, len(instances))
 	for _, instance := range instances {
 		if instance.Started() {
 			data = append(data, instance.ToInstanceData())
 		}
 	}
-	if _, _, err := storage.UpdateInstancesData(data); err != nil {
-		log.ErrorLog.Printf("failed to save instances when terminating daemon: %v", err)
+	_, _, err := storage.UpdateInstancesData(data)
+	return err
+}
+
+// withoutReservations drops the entries another process was still creating when the
+// daemon loaded the list. What the daemon holds for one is the reservation, not the
+// instance: it must not be polled, and saving it at exit could write the daemon's
+// copy (its AutoYes) over the real entry. Not refreshing it later is safe: the
+// daemon serves the list as it was at its start, so an instance whose creation
+// finishes afterwards is in the position of one created afterwards, which the
+// daemon never sees either. It is not answered by this daemon, and not harmed.
+func withoutReservations(instances []*session.Instance) []*session.Instance {
+	kept := make([]*session.Instance, 0, len(instances))
+	for _, instance := range instances {
+		if !instance.Creating() {
+			kept = append(kept, instance)
+		}
 	}
-	return nil
+	return kept
 }
 
 // LaunchDaemon launches the daemon process.

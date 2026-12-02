@@ -26,27 +26,63 @@ type fakeTmux struct {
 
 	mu   sync.Mutex
 	live map[string]bool
-	cmds []string
-	ptys []*os.File
+	// ids holds the id of each live session ("$1"). An id is never given twice.
+	ids    map[string]string
+	lastID int
+	cmds   []string
+	ptys   []*os.File
 
 	// failNewSession and failAttach make that pty start fail; failKill makes
 	// kill-session fail. goneAtAttach ends every session when the attach fails, as
-	// when the program in it has exited. onNewSession runs just before a session is
-	// made.
-	failNewSession, failAttach, failKill, goneAtAttach bool
-	onNewSession                                       func()
+	// when the program in it has exited. noID makes new-session print no id.
+	// onNewSession runs just before a session is made, onAttach just before the
+	// creator attaches to the one it made.
+	failNewSession, failAttach, failKill, goneAtAttach, noID bool
+	onNewSession, onAttach                                   func()
 }
 
 func newFakeTmux(t *testing.T) *fakeTmux {
-	return &fakeTmux{t: t, live: map[string]bool{}}
+	return &fakeTmux{t: t, live: map[string]bool{}, ids: map[string]string{}}
 }
 
 // session returns a TmuxSession for title that talks to this fake.
 func (f *fakeTmux) session(title, program string) *tmux.TmuxSession {
 	return tmux.NewTmuxSessionWithDeps(title, program, f, cmd_test.MockCmdExec{
 		RunFunc:    f.run,
-		OutputFunc: func(*exec.Cmd) ([]byte, error) { return []byte("output"), nil },
+		OutputFunc: f.output,
 	})
+}
+
+func (f *fakeTmux) output(cmd *exec.Cmd) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cmds = append(f.cmds, strings.Join(cmd.Args, " "))
+	return []byte("output"), nil
+}
+
+// addSession makes a session of that name with a new id, as any tmux user can. If
+// one is live under the name it is replaced: killed, and the name taken again.
+func (f *fakeTmux) addSession(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastID++
+	f.live[name] = true
+	f.ids[name] = fmt.Sprintf("$%d", f.lastID)
+}
+
+// named returns the live session an id or an exact "=name" target stands for.
+func (f *fakeTmux) named(target string) (string, bool) {
+	if strings.HasPrefix(target, "$") {
+		for name, id := range f.ids {
+			if id == target && f.live[name] {
+				return name, true
+			}
+		}
+		return "", false
+	}
+	// Only an exact target is honoured, so a test fails if a plain name is used.
+	name := strings.TrimPrefix(target, "=")
+	return name, name != target && f.live[name]
 }
 
 func (f *fakeTmux) run(cmd *exec.Cmd) error {
@@ -55,16 +91,20 @@ func (f *fakeTmux) run(cmd *exec.Cmd) error {
 	f.cmds = append(f.cmds, strings.Join(cmd.Args, " "))
 	switch cmd.Args[1] {
 	case "has-session":
-		if !f.live[strings.TrimPrefix(cmd.Args[2], "-t=")] {
+		if cmd.Args[2] == "-t" {
+			if _, ok := f.named(cmd.Args[3]); !ok {
+				return fmt.Errorf("can't find session")
+			}
+		} else if !f.live[strings.TrimPrefix(cmd.Args[2], "-t=")] {
 			return fmt.Errorf("can't find session")
 		}
 	case "kill-session":
-		// Only an exact target is honoured, so a test fails if a plain name is used.
-		name := strings.TrimPrefix(cmd.Args[3], "=")
-		if f.failKill || name == cmd.Args[3] || !f.live[name] {
+		name, ok := f.named(cmd.Args[3])
+		if f.failKill || !ok {
 			return fmt.Errorf("kill-session failed")
 		}
 		delete(f.live, name)
+		delete(f.ids, name)
 	}
 	return nil
 }
@@ -74,6 +114,9 @@ func (f *fakeTmux) Start(cmd *exec.Cmd) (*os.File, error) {
 	if cmd.Args[1] == "new-session" && f.onNewSession != nil {
 		f.onNewSession()
 	}
+	if cmd.Args[1] == "attach-session" && f.onAttach != nil {
+		f.onAttach()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.cmds = append(f.cmds, strings.Join(cmd.Args, " "))
@@ -82,11 +125,17 @@ func (f *fakeTmux) Start(cmd *exec.Cmd) (*os.File, error) {
 		if f.failNewSession {
 			return nil, fmt.Errorf("new-session failed")
 		}
+		f.lastID++
 		f.live[cmd.Args[4]] = true
+		f.ids[cmd.Args[4]] = fmt.Sprintf("$%d", f.lastID)
+		// new-session -P prints the id of the session it made.
+		if !f.noID && cmd.Stdout != nil {
+			fmt.Fprintln(cmd.Stdout, f.ids[cmd.Args[4]])
+		}
 	case "attach-session":
 		if f.failAttach {
 			if f.goneAtAttach {
-				f.live = map[string]bool{}
+				f.live, f.ids = map[string]bool{}, map[string]string{}
 			}
 			return nil, fmt.Errorf("attach failed")
 		}
@@ -309,8 +358,68 @@ func TestAFailedStartLeavesNothingBehind(t *testing.T) {
 
 		require.Error(t, StartNewInstance(s, instance, 10))
 
-		assert.Equal(t, []string{"tmux kill-session -t =claudesquad_doomed"}, f.issued("kill-session"))
+		assert.Equal(t, []string{"tmux kill-session -t $1"}, f.issued("kill-session"),
+			"the creator kills the session it made by its id, never by name")
 		assert.False(t, branchExists(repo, instance.Branch))
+		requireNothingLeft(t, f, repo, instance)
+	})
+
+	t.Run("a session whose id is not known is not killed, and is named", func(t *testing.T) {
+		s := realStorage(t)
+		repo := newRepo(t)
+		f := newFakeTmux(t)
+		f.failAttach = true
+		f.noID = true
+		instance := newInstanceFor(t, f, InstanceOptions{Title: "anon", Path: repo})
+
+		err := StartNewInstance(s, instance, 10)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "left behind: tmux session claudesquad_anon: not killed")
+		assert.Empty(t, f.issued("kill-session"))
+		assert.Equal(t, []string{"claudesquad_anon"}, f.liveSessions())
+		assert.False(t, branchExists(repo, instance.Branch))
+		assert.NoDirExists(t, instance.GetWorktreePath())
+		assert.Empty(t, titlesOnDisk(t))
+	})
+
+	// The name is not proof: between the creator's new-session and its rollback its
+	// session can be killed and the name taken by a session that is not its own.
+	t.Run("a session that took the name during the start is not killed", func(t *testing.T) {
+		s := realStorage(t)
+		repo := newRepo(t)
+		f := newFakeTmux(t)
+		instance := newInstanceFor(t, f, InstanceOptions{Title: "taken", Path: repo})
+		f.onAttach = func() {
+			require.NoError(t, secondStorage(t).DeleteInstance("taken"))
+			f.addSession("claudesquad_taken")
+		}
+
+		err := StartNewInstance(s, instance, 10)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "removed from the list")
+		assert.NotContains(t, err.Error(), "left behind")
+
+		assert.Equal(t, []string{"tmux kill-session -t $1"}, f.issued("kill-session"))
+		assert.Equal(t, []string{"claudesquad_taken"}, f.liveSessions(), "the other session must survive")
+		assert.Equal(t, "$2", f.ids["claudesquad_taken"])
+		assert.False(t, branchExists(repo, instance.Branch))
+		assert.Equal(t, 1, worktreeCount(t, repo))
+		assert.NoDirExists(t, instance.GetWorktreePath())
+		assert.False(t, instance.Started())
+	})
+
+	t.Run("a requested branch made from the remote is kept, and named", func(t *testing.T) {
+		s := realStorage(t)
+		repo := newRepo(t)
+		gitOut(t, repo, "update-ref", "refs/remotes/origin/remote-only", "HEAD")
+		f := newFakeTmux(t)
+		f.failNewSession = true
+		instance := newInstanceFor(t, f, InstanceOptions{Title: "tracking", Path: repo, Branch: "remote-only"})
+
+		err := StartNewInstance(s, instance, 10)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "left behind: branch remote-only: kept")
+		assert.True(t, branchExists(repo, "remote-only"), "a requested branch is never deleted")
 		requireNothingLeft(t, f, repo, instance)
 	})
 
@@ -351,8 +460,8 @@ func TestAFailedStartLeavesNothingBehind(t *testing.T) {
 		repo := newRepo(t)
 		f := newFakeTmux(t)
 		instance := newInstanceFor(t, f, InstanceOptions{Title: "x", Path: repo})
-		// Another writer kills the reservation and creates its own "x". From then on
-		// the session named for "x" stands for that instance's.
+		// Another writer removes the reservation and reserves its own "x". The
+		// creator undoes what it made: its own session, by id, and nothing by name.
 		f.onNewSession = func() {
 			other := secondStorage(t)
 			require.NoError(t, other.DeleteInstance("x"))
@@ -361,11 +470,10 @@ func TestAFailedStartLeavesNothingBehind(t *testing.T) {
 
 		err := StartNewInstance(s, instance, 10)
 		require.ErrorIs(t, err, ErrInstanceReplaced)
-		assert.Contains(t, err.Error(), "tmux session claudesquad_x was left alone")
 		assert.NotContains(t, err.Error(), "left behind")
 
-		assert.Empty(t, f.issued("kill-session"), "a session that may be another instance's must not be killed")
-		assert.Equal(t, []string{"claudesquad_x"}, f.liveSessions())
+		assert.Equal(t, []string{"tmux kill-session -t $1"}, f.issued("kill-session"))
+		assert.Empty(t, f.liveSessions())
 		for _, pty := range f.ptys {
 			_, statErr := pty.Stat()
 			assert.Error(t, statErr, "the creator must let go of the session")
@@ -387,7 +495,7 @@ func TestAFailedStartLeavesNothingBehind(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "removed from the list")
 
-		assert.Len(t, f.issued("kill-session"), 1)
+		assert.Equal(t, []string{"tmux kill-session -t $1"}, f.issued("kill-session"))
 		assert.False(t, branchExists(repo, instance.Branch))
 		requireNothingLeft(t, f, repo, instance)
 	})
@@ -579,17 +687,80 @@ func TestAReaderOfAReservationTakesTheRealState(t *testing.T) {
 }
 
 // What a creator that died part-way leaves is a reservation nobody will finish. It
-// cannot be resumed, and it can be killed.
+// cannot be resumed, and it can be killed. Killing it removes its entry only: the
+// process that loaded it made nothing, and a session, worktree or branch under its
+// names may be someone else's (an orphan session the creator refused, for one).
 func TestALeftoverReservationCanBeKilledNotResumed(t *testing.T) {
 	realStorage(t)
-	writeStateFileDirectly(t, InstanceData{Title: "left", Status: Paused, Creating: true, CreatedAt: time.Now()})
+	repo := newRepo(t)
+	gitOut(t, repo, "branch", "left-branch")
+	worktree := filepath.Join(t.TempDir(), "left-worktree")
+	require.NoError(t, os.MkdirAll(worktree, 0755))
+	writeStateFileDirectly(t, InstanceData{
+		Title: "left", Status: Paused, Creating: true, CreatedAt: time.Now(), Branch: "left-branch",
+		Worktree: GitWorktreeData{RepoPath: repo, WorktreePath: worktree, BranchName: "left-branch"},
+	})
 	s := secondStorage(t)
 
 	instances, err := s.LoadInstances()
 	require.NoError(t, err)
 	require.Len(t, instances, 1)
-	assert.ErrorIs(t, s.Refresh(instances[0]), ErrInstanceCreating)
-	assert.ErrorIs(t, instances[0].Resume(), ErrInstanceCreating)
-	require.NoError(t, s.DeleteInstanceData(instances[0].ToInstanceData()))
+	loaded := instances[0]
+	f := newFakeTmux(t)
+	f.addSession("claudesquad_left")
+	loaded.SetTmuxSession(f.session("left", "claude"))
+
+	assert.ErrorIs(t, s.Refresh(loaded), ErrInstanceCreating)
+	assert.ErrorIs(t, loaded.Resume(), ErrInstanceCreating)
+	assert.Equal(t, "tmux session claudesquad_left, worktree "+worktree+", branch left-branch", loaded.ReservedNames())
+
+	require.NoError(t, s.DeleteReservation(loaded.ToInstanceData()))
+	require.NoError(t, loaded.Kill())
 	assert.Empty(t, titlesOnDisk(t))
+	assert.Empty(t, f.issued("kill-session"), "a reservation's session is not this process's to kill")
+	assert.Equal(t, []string{"claudesquad_left"}, f.liveSessions())
+	assert.DirExists(t, worktree)
+	assert.True(t, branchExists(repo, "left-branch"))
+}
+
+// DeleteReservation cancels a creation by identity, and only while it is one: an
+// instance whose creator finished is not dropped from the list by a stale reader.
+func TestDeleteReservationOnlyDeletesAReservation(t *testing.T) {
+	s := realStorage(t)
+	created := time.Now()
+	held := InstanceData{Title: "x", Status: Paused, Creating: true, CreatedAt: created}
+
+	writeStateFileDirectly(t, InstanceData{Title: "x", Status: Running, CreatedAt: created})
+	assert.ErrorIs(t, s.DeleteReservation(held), ErrNotReservation)
+	assert.Equal(t, []string{"x"}, titlesOnDisk(t))
+
+	writeStateFileDirectly(t, InstanceData{Title: "x", Status: Paused, Creating: true, CreatedAt: created.Add(time.Second)})
+	assert.ErrorIs(t, s.DeleteReservation(held), ErrInstanceReplaced)
+	assert.Equal(t, []string{"x"}, titlesOnDisk(t))
+
+	writeStateFileDirectly(t, held)
+	require.NoError(t, s.DeleteReservation(held))
+	assert.Empty(t, titlesOnDisk(t))
+}
+
+// CheckHeld tells a holder whether the stored entry is still its instance.
+func TestCheckHeld(t *testing.T) {
+	realStorage(t)
+	created := time.Now()
+	row := InstanceData{Title: "x", Status: Paused, CreatedAt: created}
+	writeStateFileDirectly(t, row)
+	s := secondStorage(t)
+	instances, err := s.LoadInstances()
+	require.NoError(t, err)
+	require.Len(t, instances, 1)
+
+	require.NoError(t, s.CheckHeld(instances[0]))
+
+	row.CreatedAt = created.Add(time.Second)
+	writeStateFileDirectly(t, row)
+	assert.ErrorIs(t, s.CheckHeld(instances[0]), ErrInstanceReplaced)
+
+	writeStateFileDirectly(t)
+	assert.ErrorIs(t, s.CheckHeld(instances[0]), ErrInstanceNotFound)
+	assert.Empty(t, titlesOnDisk(t), "a check writes nothing")
 }

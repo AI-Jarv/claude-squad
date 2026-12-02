@@ -37,11 +37,19 @@ type GitWorktree struct {
 	// is made, so Undo removes exactly that. They are not stored.
 	madeWorktree bool
 	madeBranch   bool
+	// madeLocalBranch records that Setup made the local copy of a requested branch
+	// that was only on the remote. Undo keeps that branch, and says so.
+	madeLocalBranch bool
 }
 
 // ErrBranchExists means a new instance's branch name is already a branch. The
 // instance did not create that branch and must not adopt, and later delete, it.
 var ErrBranchExists = errors.New("branch already exists")
+
+// ErrWorktreePathTaken means something is already at a new instance's worktree path,
+// or git has a worktree recorded there. The instance did not make it, so it is not
+// removed to make room.
+var ErrWorktreePathTaken = errors.New("worktree path is already in use (nothing was removed)")
 
 func NewGitWorktreeFromStorage(repoPath string, worktreePath string, sessionName string, branchName string, baseCommitSHA string, isExistingBranch bool) *GitWorktree {
 	return &GitWorktree{

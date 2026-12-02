@@ -303,6 +303,23 @@ func (l *List) Kill() {
 	l.items = append(l.items[:l.selectedIdx], l.items[l.selectedIdx+1:]...)
 }
 
+// KillInstance kills the given instance and removes its row, whichever row is
+// selected: the selection can move between a question about an instance and its
+// answer. The selection stays on the row it was on, unless that is the row removed.
+func (l *List) KillInstance(target *session.Instance) {
+	selected := l.GetSelectedInstance()
+	for i, item := range l.items {
+		if item == target {
+			l.selectedIdx = i
+			l.Kill()
+			if selected != target {
+				l.SelectInstance(selected)
+			}
+			return
+		}
+	}
+}
+
 func (l *List) Attach() (chan struct{}, error) {
 	targetInstance := l.items[l.selectedIdx]
 	return targetInstance.Attach()

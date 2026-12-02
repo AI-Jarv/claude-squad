@@ -309,7 +309,7 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.list.SelectInstance(msg.instance)
 
 		if msg.err != nil {
-			m.list.Kill()
+			m.list.KillInstance(msg.instance)
 			return m, tea.Batch(m.handleError(msg.err), m.instanceChanged())
 		}
 
@@ -712,14 +712,19 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 			return m, nil
 		}
 
+		// An entry loaded while it was being created is brought up to date first,
+		// so the kill removes what the instance really has. One that is still being
+		// created is another process's: only its list entry is removed.
+		if err := m.storage.Refresh(selected); errors.Is(err, session.ErrInstanceCreating) {
+			return m, m.confirmAction(reservationKillMessage(selected), m.removeReservation(selected))
+		} else if reservationEnded(err) {
+			return m, tea.Batch(m.handleError(m.dropReservationRow(selected)), m.instanceChanged())
+		} else if err != nil {
+			return m, m.handleError(err)
+		}
+
 		// Create the kill action as a tea.Cmd
 		killAction := func() tea.Msg {
-			// An entry loaded while it was being created is brought up to date first,
-			// so the kill removes what the instance really has. One that is still
-			// being created can be killed as it is: that clears a dead creator's.
-			if err := m.storage.Refresh(selected); err != nil && !errors.Is(err, session.ErrInstanceCreating) {
-				return err
-			}
 			// Get worktree and check if branch is checked out
 			worktree, err := selected.GetGitWorktree()
 			if err != nil {
@@ -743,8 +748,8 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 				return err
 			}
 
-			// Then kill the instance
-			m.list.Kill()
+			// Then kill the instance: this one, whichever row is selected by now.
+			m.list.KillInstance(selected)
 			return instanceChangedMsg{}
 		}
 
@@ -782,6 +787,12 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 
 		// Show help screen before pausing
 		m.showHelpScreen(helpTypeInstanceCheckout{}, func() {
+			// Pausing kills the tmux session of the instance's name. If another
+			// writer has removed or replaced the instance, that session is not its.
+			if err := m.storage.CheckHeld(selected); err != nil {
+				m.handleError(err)
+				return
+			}
 			if err := selected.Pause(); err != nil {
 				m.handleError(err)
 			}
@@ -817,6 +828,11 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 		}
 		if wasCreating && !selected.Paused() {
 			return m, tea.Batch(tea.WindowSize(), m.instanceChanged())
+		}
+		// Resuming attaches to, or starts, the tmux session of the instance's name:
+		// not for an instance another writer has removed or replaced.
+		if err := m.storage.CheckHeld(selected); err != nil {
+			return m, m.handleError(err)
 		}
 		if err := selected.Resume(); err != nil {
 			return m, m.handleError(err)
@@ -1069,6 +1085,55 @@ func (m *home) cancelPromptOverlay() tea.Cmd {
 			return nil
 		},
 	)
+}
+
+// reservationKillMessage asks about removing an entry that another process is still
+// creating, or stopped creating. It names what that process may have made, because
+// none of it is touched and the user may need to check it.
+func reservationKillMessage(instance *session.Instance) string {
+	return fmt.Sprintf("[!] '%s' is still being created elsewhere, or its creator stopped. "+
+		"Remove its list entry only? Nothing is killed or deleted; check afterwards: %s.",
+		instance.Title, instance.ReservedNames())
+}
+
+// removeReservation removes the stored entry of an instance this process loaded as a
+// reservation, and its row. It kills no tmux session and removes no worktree or
+// branch: this process made none, and a session of that name may be an orphan the
+// creator refused. A creator still at work finds its entry gone and undoes its own.
+func (m *home) removeReservation(selected *session.Instance) tea.Cmd {
+	return func() tea.Msg {
+		// The confirmation discards this result, so the error is shown here.
+		if err := m.storage.DeleteReservation(selected.ToInstanceData()); reservationEnded(err) {
+			err = m.dropReservationRow(selected)
+			m.handleError(err)
+			return err
+		} else if err != nil {
+			m.handleError(err)
+			return err
+		}
+		log.WarningLog.Printf("removed the list entry of %s, which was still being created; left alone: %s",
+			selected.Title, selected.ReservedNames())
+		// For a reservation, Kill removes the row and nothing else (Instance.Kill).
+		// It is this row, whichever one is selected by now.
+		m.list.KillInstance(selected)
+		return instanceChangedMsg{}
+	}
+}
+
+// reservationEnded reports whether err says the stored entry of a reservation this
+// process loaded is gone, or is another instance's: its creator failed and removed
+// it, or someone else did.
+func reservationEnded(err error) bool {
+	return errors.Is(err, session.ErrInstanceNotFound) || errors.Is(err, session.ErrInstanceReplaced)
+}
+
+// dropReservationRow removes the row of such a reservation, which nothing else
+// would ever remove: it has no stored entry left to kill or resume. Only the row
+// goes (Instance.Kill does nothing for a reservation). It returns what to tell the
+// user.
+func (m *home) dropReservationRow(selected *session.Instance) error {
+	m.list.KillInstance(selected)
+	return fmt.Errorf("'%s' was already removed from the list; its row is cleared", selected.Title)
 }
 
 // confirmAction shows a confirmation modal and stores the action to execute on confirm

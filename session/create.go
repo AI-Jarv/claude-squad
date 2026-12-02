@@ -55,7 +55,8 @@ func createInstance(storage *Storage, opts CreateOptions, newSession func(title,
 //  4. It writes the instance's real state over the reservation.
 //
 // If anything after step 1 fails, it removes exactly what it made (see undoCreate)
-// and the reservation, and the error names anything it could not remove.
+// and the reservation, and the error names anything it could not remove. The tmux
+// session is killed by the id it was given at creation, never by name.
 //
 // The reservation is stored as a PAUSED entry, marked Creating, that carries the
 // planned branch and worktree path. Paused is the one state every other reader leaves
@@ -66,10 +67,13 @@ func createInstance(storage *Storage, opts CreateOptions, newSession func(title,
 //
 // A process that loaded the reservation holds that paused copy, not the real state.
 // The Creating mark is how it knows: Storage.Refresh replaces the copy once the
-// creator has finished, and until then the instance cannot be resumed. It can be
-// killed, which is how the leftover of a creator that died part-way is cleared (its
-// branch, if it got as far as making one, stays). A creator whose reservation was
-// killed finds it gone at step 4 and undoes its work.
+// creator has finished, and until then the instance cannot be resumed. Killing it
+// there removes the reservation and nothing else (Storage.DeleteReservation,
+// Instance.Kill): that process made none of it, and a session of that name may be
+// the orphan step 2 refuses. That is how the leftover of a creator that died
+// part-way is cleared; what the creator had made by then stays, for the user to
+// check. A live creator whose reservation was removed finds it gone, or replaced, at
+// step 4 and undoes its own work.
 func StartNewInstance(storage *Storage, instance *Instance, limit int) error {
 	if instance.Title == "" {
 		return fmt.Errorf("instance title cannot be empty")
@@ -112,17 +116,16 @@ func StartNewInstance(storage *Storage, instance *Instance, limit int) error {
 	case err != nil:
 		err = fmt.Errorf("failed to save instance %s: %w", instance.Title, err)
 	case len(replaced) > 0:
-		// The session of this name may be the other instance's by now: it is not
-		// killed. If it is still this creator's, it is left running, and named.
-		err = fmt.Errorf("%w: %s (tmux session %s was left alone)",
-			ErrInstanceReplaced, instance.Title, tmux.SessionName(instance.Title))
+		// The session of this name may be the other instance's by now. The undo
+		// below kills this creator's own session by its id, or none.
+		err = fmt.Errorf("%w: %s", ErrInstanceReplaced, instance.Title)
 	case len(gone) > 0:
 		// Another writer deleted the reservation: the instance stays deleted.
 		err = fmt.Errorf("instance %s was removed from the list while it was being created", instance.Title)
 	default:
 		return nil
 	}
-	if undoErr := instance.undoCreate(len(replaced) == 0); undoErr != nil {
+	if undoErr := instance.undoCreate(); undoErr != nil {
 		err = fmt.Errorf("%w (%v)", err, undoErr)
 	}
 	instance.started = false

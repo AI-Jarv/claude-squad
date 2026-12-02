@@ -218,7 +218,7 @@ func TestSetupNewWorktree_DoesNotDeleteABranchThatAppeared(t *testing.T) {
 	mustRunGit(t, repoPath, "branch", "raced")
 
 	g := &GitWorktree{repoPath: repoPath, worktreePath: filepath.Join(worktreeDir, "raced"), branchName: "raced"}
-	if err := g.setupNewWorktree(); err == nil {
+	if err := g.setupNewWorktree(true); err == nil {
 		t.Fatal("setupNewWorktree() succeeded on an existing branch")
 	}
 	if err := g.Undo(); err != nil {
@@ -297,5 +297,120 @@ func TestUndo_WhenTheWorktreeIsAlreadyGone(t *testing.T) {
 	}
 	if hasBranch(repoPath, "fresh2") {
 		t.Fatal("the branch Setup created was not removed")
+	}
+}
+
+// A new instance has made nothing yet, so whatever is at its planned path is not its
+// own: Setup refuses it and removes nothing, and Undo has nothing to undo.
+func TestSetupNew_RefusesAnOccupiedPath(t *testing.T) {
+	for _, existingBranch := range []bool{false, true} {
+		repoPath, worktreeDir := newTestRepo(t)
+		mustRunGit(t, repoPath, "branch", "asked")
+
+		// A directory git knows nothing about.
+		occupied := filepath.Join(worktreeDir, "occupied")
+		keep := filepath.Join(occupied, "work.txt")
+		if err := os.MkdirAll(occupied, 0755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(keep, []byte("someone's work\n"), 0644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		// Another worktree, registered at the path, with uncommitted work in it.
+		other := filepath.Join(worktreeDir, "other")
+		mustRunGit(t, repoPath, "worktree", "add", "-b", "other", other)
+		otherKeep := filepath.Join(other, "work.txt")
+		if err := os.WriteFile(otherKeep, []byte("someone's work\n"), 0644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		// A registered worktree whose directory is gone.
+		stale := filepath.Join(worktreeDir, "stale")
+		mustRunGit(t, repoPath, "worktree", "add", "-b", "stale", stale)
+		if err := os.RemoveAll(stale); err != nil {
+			t.Fatalf("remove: %v", err)
+		}
+		before := mustRunGit(t, repoPath, "worktree", "list", "--porcelain")
+
+		for _, path := range []string{occupied, other, stale} {
+			g := &GitWorktree{repoPath: repoPath, worktreePath: path, branchName: "fresh"}
+			if existingBranch {
+				g.branchName, g.isExistingBranch = "asked", true
+			}
+			if err := g.SetupNew(); !errors.Is(err, ErrWorktreePathTaken) {
+				t.Fatalf("SetupNew() at %s error = %v, want ErrWorktreePathTaken", path, err)
+			}
+			if err := g.Undo(); err != nil {
+				t.Fatalf("Undo() error = %v", err)
+			}
+		}
+		for _, path := range []string{keep, otherKeep} {
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("%s was removed: %v", path, err)
+			}
+		}
+		if after := mustRunGit(t, repoPath, "worktree", "list", "--porcelain"); after != before {
+			t.Fatalf("registered worktrees changed:\n%s\nwant:\n%s", after, before)
+		}
+		if hasBranch(repoPath, "fresh") {
+			t.Fatal("a branch was made for a refused path")
+		}
+	}
+}
+
+// `git worktree add` exits non-zero when the post-checkout hook does, after it has
+// registered the worktree and made its directory. Setup removes that worktree, and
+// Undo then removes the branch.
+func TestSetupNew_RemovesTheWorktreeOfAFailedAdd(t *testing.T) {
+	repoPath, worktreeDir := newTestRepo(t)
+	hook := filepath.Join(repoPath, ".git", "hooks", "post-checkout")
+	if err := os.MkdirAll(filepath.Dir(hook), 0755); err != nil {
+		t.Fatalf("mkdir hooks: %v", err)
+	}
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 1\n"), 0755); err != nil {
+		t.Fatalf("write hook: %v", err)
+	}
+	before := mustRunGit(t, repoPath, "worktree", "list", "--porcelain")
+
+	g := &GitWorktree{repoPath: repoPath, worktreePath: filepath.Join(worktreeDir, "hooked"), branchName: "hooked"}
+	err := g.SetupNew()
+	if err == nil {
+		t.Skip("this git does not fail `worktree add` on a failing post-checkout hook")
+	}
+	if strings.Contains(err.Error(), "left behind") {
+		t.Fatalf("SetupNew() error = %v, want the worktree removed", err)
+	}
+	if _, statErr := os.Stat(g.worktreePath); !os.IsNotExist(statErr) {
+		t.Fatalf("the worktree of the failed add is still there, err = %v", statErr)
+	}
+	if after := mustRunGit(t, repoPath, "worktree", "list", "--porcelain"); after != before {
+		t.Fatalf("the worktree of the failed add is still registered:\n%s", after)
+	}
+	if err := g.Undo(); err != nil {
+		t.Fatalf("Undo() error = %v", err)
+	}
+	if hasBranch(repoPath, "hooked") {
+		t.Fatal("the branch Setup created was not removed")
+	}
+}
+
+// A requested branch that was only on the remote gets a local copy. Undo removes the
+// worktree, keeps the branch (it was asked for), and names it as kept.
+func TestUndo_NamesALocalBranchMadeFromTheRemote(t *testing.T) {
+	repoPath, worktreeDir := newTestRepo(t)
+	mustRunGit(t, repoPath, "update-ref", "refs/remotes/origin/remote-only", "HEAD")
+
+	g := &GitWorktree{repoPath: repoPath, worktreePath: filepath.Join(worktreeDir, "remote-only"), branchName: "remote-only", isExistingBranch: true}
+	if err := g.SetupNew(); err != nil {
+		t.Fatalf("SetupNew() error = %v", err)
+	}
+	err := g.Undo()
+	if err == nil || !strings.Contains(err.Error(), "branch remote-only: kept") {
+		t.Fatalf("Undo() error = %v, want the kept branch named", err)
+	}
+	if _, statErr := os.Stat(g.worktreePath); !os.IsNotExist(statErr) {
+		t.Fatalf("worktree still exists, err = %v", statErr)
+	}
+	if !hasBranch(repoPath, "remote-only") {
+		t.Fatal("a requested branch was deleted")
 	}
 }

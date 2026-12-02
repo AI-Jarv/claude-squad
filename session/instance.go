@@ -323,7 +323,7 @@ func (i *Instance) Start(firstTimeSetup bool) error {
 		// made, and only that: the deferred Kill does nothing for an instance that is
 		// not started, and Cleanup would delete a branch this instance did not create.
 		if err := i.gitWorktree.SetupNew(); err != nil {
-			if cleanupErr := i.undoCreate(true); cleanupErr != nil {
+			if cleanupErr := i.undoCreate(); cleanupErr != nil {
 				err = fmt.Errorf("%w (%v)", err, cleanupErr)
 			}
 			setupErr = fmt.Errorf("failed to setup git worktree: %w", err)
@@ -332,7 +332,7 @@ func (i *Instance) Start(firstTimeSetup bool) error {
 
 		// Create new session
 		if err := i.tmuxSession.Start(i.gitWorktree.GetWorktreePath()); err != nil {
-			if cleanupErr := i.undoCreate(true); cleanupErr != nil {
+			if cleanupErr := i.undoCreate(); cleanupErr != nil {
 				err = fmt.Errorf("%w (%v)", err, cleanupErr)
 			}
 			setupErr = fmt.Errorf("failed to start new session: %w", err)
@@ -368,19 +368,16 @@ func (i *Instance) planWorktree() error {
 
 // undoCreate removes what a first Start made in this process and nothing else: the
 // tmux session if this process created it, the worktree if it added it, and the
-// branch only if it created it. The error lists whatever could not be removed.
+// branch only if it created it. The error lists whatever could not be removed, and
+// anything it made and keeps on purpose.
 //
-// With killSession false the session is not killed, only let go of: for when the
-// session of that name may no longer be this instance's.
-func (i *Instance) undoCreate(killSession bool) error {
+// The session is killed by the id tmux gave it when this process made it, never by
+// name (see tmux.CloseCreated): the session of that name may by now be another's.
+func (i *Instance) undoCreate() error {
 	var left []string
-	if !killSession {
-		_ = i.Release()
-	} else if i.tmuxSession != nil && i.tmuxSession.Created() {
-		// A session that is already gone (its program exited, or another writer
-		// killed it) cannot be killed, and is not left behind.
-		if err := i.tmuxSession.Close(); err != nil && i.tmuxSession.DoesSessionExist() {
-			left = append(left, fmt.Sprintf("tmux session %s: %v", tmux.SessionName(i.Title), err))
+	if i.tmuxSession != nil {
+		if err := i.tmuxSession.CloseCreated(); err != nil {
+			left = append(left, err.Error())
 		}
 	}
 	if i.gitWorktree != nil {
@@ -436,10 +433,24 @@ func (i *Instance) Release() error {
 	return i.tmuxSession.Release()
 }
 
+// ReservedNames names what the creator of a reservation may have made by now, for a
+// reader that removes the reservation and must leave all of it alone.
+func (i *Instance) ReservedNames() string {
+	return fmt.Sprintf("tmux session %s, worktree %s, branch %s",
+		tmux.SessionName(i.Title), i.GetWorktreePath(), i.Branch)
+}
+
 // Kill terminates the instance and cleans up all resources
 func (i *Instance) Kill() error {
 	if !i.started {
 		// If instance was never started, just return success
+		return nil
+	}
+	// A reservation this process loaded was made by another process, and all it
+	// holds is names. A tmux session, worktree or branch found under those names is
+	// not known to be the instance's (the creator refuses an orphan session of that
+	// name, and leaves it), so nothing is killed or removed.
+	if i.creating {
 		return nil
 	}
 

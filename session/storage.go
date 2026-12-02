@@ -60,9 +60,14 @@ var (
 	// instance from the one the caller holds: the caller's was deleted and another
 	// was created under the same title.
 	ErrInstanceReplaced = errors.New("the stored instance with that name is a different instance")
+	// ErrInstanceNotFound means no stored entry has the title.
+	ErrInstanceNotFound = errors.New("instance not found")
 	// ErrInstanceCreating means the stored entry is still a reservation: its creator
 	// has not finished, or stopped part-way. Such an entry can be killed, not resumed.
 	ErrInstanceCreating = errors.New("the instance is still being created (if its creator has stopped, kill it)")
+	// ErrNotReservation means the entry is no longer a reservation: its creator has
+	// finished, and it is an instance like any other.
+	ErrNotReservation = errors.New("the instance has finished starting")
 )
 
 // sameInstance reports whether two entries describe the same instance. A title can
@@ -390,6 +395,25 @@ func (s *Storage) Refresh(instance *Instance) error {
 		return nil
 	}
 	held := instance.ToInstanceData()
+	row, err := s.storedRow(held)
+	if err != nil {
+		return err
+	}
+	if row.Creating {
+		return fmt.Errorf("%w: %s", ErrInstanceCreating, held.Title)
+	}
+	if err := instance.adopt(*row); err != nil {
+		return err
+	}
+	row.Status = instance.Status
+	s.setBase(*row)
+	return nil
+}
+
+// storedRow reads the stored entry for the instance the caller holds. It returns
+// ErrInstanceNotFound if no entry has the title, and ErrInstanceReplaced if the
+// title now belongs to a different instance. It writes nothing.
+func (s *Storage) storedRow(held InstanceData) (*InstanceData, error) {
 	var row *InstanceData
 	err := s.mutate(func(stored []InstanceData) ([]InstanceData, error) {
 		for i := range stored {
@@ -399,23 +423,25 @@ func (s *Storage) Refresh(instance *Instance) error {
 		}
 		return nil, errNotWritten
 	})
-	if !errors.Is(err, errNotWritten) {
-		return err
-	}
 	switch {
+	case !errors.Is(err, errNotWritten):
+		return nil, err
 	case row == nil:
-		return fmt.Errorf("instance not found: %s", held.Title)
+		return nil, fmt.Errorf("%w: %s", ErrInstanceNotFound, held.Title)
 	case !sameInstance(*row, held):
-		return fmt.Errorf("%w: %s", ErrInstanceReplaced, held.Title)
-	case row.Creating:
-		return fmt.Errorf("%w: %s", ErrInstanceCreating, held.Title)
+		return nil, fmt.Errorf("%w: %s", ErrInstanceReplaced, held.Title)
 	}
-	if err := instance.adopt(*row); err != nil {
-		return err
-	}
-	row.Status = instance.Status
-	s.setBase(*row)
-	return nil
+	return row, nil
+}
+
+// CheckHeld reports whether the stored entry of that title is still the instance
+// the caller holds: ErrInstanceNotFound or ErrInstanceReplaced if another writer
+// has deleted it, or deleted it and made another of that name. The tmux session
+// name follows from the title, so after that a session of the name is not this
+// instance's, and the caller must not kill, attach to or start one for it.
+func (s *Storage) CheckHeld(instance *Instance) error {
+	_, err := s.storedRow(instance.ToInstanceData())
+	return err
 }
 
 // LoadInstancesRaw loads instance data without starting them.
@@ -464,17 +490,26 @@ func (s *Storage) LoadInstances() ([]*Instance, error) {
 // any instance. A caller that holds an instance should use DeleteInstanceData, which
 // will not delete a different instance that has taken the title.
 func (s *Storage) DeleteInstance(title string) error {
-	return s.deleteWhere(title, nil)
+	return s.deleteWhere(title, nil, false)
 }
 
 // DeleteInstanceData removes the stored entry for the instance the caller holds. If
 // the title is stored but now belongs to a different instance, nothing is deleted
 // and ErrInstanceReplaced is returned.
 func (s *Storage) DeleteInstanceData(held InstanceData) error {
-	return s.deleteWhere(held.Title, &held)
+	return s.deleteWhere(held.Title, &held, false)
 }
 
-func (s *Storage) deleteWhere(title string, held *InstanceData) error {
+// DeleteReservation removes the stored entry for the instance the caller holds, if
+// it is still a reservation. It is how a process that did not create the instance
+// cancels it: the entry goes, and nothing else is touched. If the creator finished
+// first, nothing is deleted and ErrNotReservation is returned, so a finished
+// instance is never dropped from the list with its session left running.
+func (s *Storage) DeleteReservation(held InstanceData) error {
+	return s.deleteWhere(held.Title, &held, true)
+}
+
+func (s *Storage) deleteWhere(title string, held *InstanceData, reservationOnly bool) error {
 	err := s.mutate(func(stored []InstanceData) ([]InstanceData, error) {
 		kept := make([]InstanceData, 0, len(stored))
 		for _, d := range stored {
@@ -482,10 +517,12 @@ func (s *Storage) deleteWhere(title string, held *InstanceData) error {
 				kept = append(kept, d)
 			} else if held != nil && !sameInstance(d, *held) {
 				return nil, fmt.Errorf("%w: %s", ErrInstanceReplaced, title)
+			} else if reservationOnly && !d.Creating {
+				return nil, fmt.Errorf("%w: %s", ErrNotReservation, title)
 			}
 		}
 		if len(kept) == len(stored) {
-			return nil, fmt.Errorf("instance not found: %s", title)
+			return nil, fmt.Errorf("%w: %s", ErrInstanceNotFound, title)
 		}
 		return kept, nil
 	})
@@ -510,7 +547,7 @@ func (s *Storage) UpdateInstance(instance *Instance) error {
 		return fmt.Errorf("%w: %s", ErrInstanceReplaced, data.Title)
 	}
 	if len(gone) > 0 {
-		return fmt.Errorf("instance not found: %s", data.Title)
+		return fmt.Errorf("%w: %s", ErrInstanceNotFound, data.Title)
 	}
 	return nil
 }
