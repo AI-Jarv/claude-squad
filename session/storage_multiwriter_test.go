@@ -411,3 +411,25 @@ func TestALoadTimePauseIsNotThisProcessesDecision(t *testing.T) {
 	require.NoError(t, dashboard.SyncInstances([]*Instance{heldInstance(parked)}))
 	assert.Equal(t, Running, rowsOnDisk(t)["lane"].Status)
 }
+
+// After this process deletes an instance, a save that still holds it (the list is
+// updated after the delete) must not put it back.
+func TestADeletedInstanceStillHeldIsNotReinserted(t *testing.T) {
+	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	realStorage(t)
+	doomed := InstanceData{Title: "doomed", CreatedAt: t1}
+	writeStateFileDirectly(t, doomed, InstanceData{Title: "keep", CreatedAt: t1})
+	dashboard := loaded(t)
+
+	require.NoError(t, dashboard.DeleteInstanceData(doomed))
+	require.NoError(t, dashboard.SyncInstances([]*Instance{heldInstance(doomed), started("keep", "b")}))
+	gone, _, err := dashboard.UpdateInstancesData([]InstanceData{doomed})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"doomed"}, gone)
+	assert.Equal(t, []string{"keep"}, titlesOnDisk(t))
+
+	// A new instance under the same title is still accepted.
+	fresh := InstanceData{Title: "doomed", CreatedAt: t1.Add(time.Hour)}
+	require.NoError(t, dashboard.SyncInstances([]*Instance{heldInstance(fresh)}))
+	assert.ElementsMatch(t, []string{"keep", "doomed"}, titlesOnDisk(t))
+}

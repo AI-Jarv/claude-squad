@@ -61,7 +61,8 @@ func DefaultState() *State {
 }
 
 // LockFileName is the advisory lock every writer of the state file holds while it
-// reads, changes and rewrites it.
+// reads, changes and rewrites it. It sits beside the state file itself; if that is
+// reached through a symbolic link, beside the link's target, under the target's name.
 const LockFileName = StateFileName + ".lock"
 
 // ErrStateCorrupt means the state file exists but cannot be parsed. Nothing is
@@ -230,18 +231,24 @@ func updateState(fn func(state *State) error, replaceCorrupt bool) error {
 		return fmt.Errorf("failed to create config directory: %w", err)
 	}
 
-	unlock, err := lockStateFile(filepath.Join(configDir, LockFileName))
+	// Resolve symbolic links first, in the directory and in the file itself. The
+	// write must go to the link's target: renaming over the link would replace it
+	// with a regular file and leave the target stale. And the lock must sit beside
+	// the real file: two paths that reach the same state file through different
+	// links must take the same lock.
+	if resolved, err := filepath.EvalSymlinks(configDir); err == nil {
+		configDir = resolved
+	}
+	statePath := filepath.Join(configDir, StateFileName)
+	if resolved, err := filepath.EvalSymlinks(statePath); err == nil {
+		statePath = resolved
+	}
+
+	unlock, err := lockStateFile(statePath + ".lock")
 	if err != nil {
 		return err
 	}
 	defer unlock()
-
-	statePath := filepath.Join(configDir, StateFileName)
-	// If the state file is a symbolic link, write its target: renaming over the link
-	// itself would replace it with a regular file and leave the target stale.
-	if resolved, err := filepath.EvalSymlinks(statePath); err == nil {
-		statePath = resolved
-	}
 
 	state, _, err := readStateFile(statePath)
 	if err != nil {

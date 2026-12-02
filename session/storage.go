@@ -180,12 +180,6 @@ func (s *Storage) setBase(rows ...InstanceData) {
 	}
 }
 
-func (s *Storage) forget(title string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.base, title)
-}
-
 // baseOf returns the caller's instance as this process last knew it stored, or nil
 // if it has never seen that instance stored. A base for a different instance that
 // had the same title does not count: that instance is gone, and this one is new.
@@ -442,7 +436,10 @@ func (s *Storage) deleteWhere(title string, held *InstanceData) error {
 	if err != nil {
 		return err
 	}
-	s.forget(title)
+	// The base is kept, not forgotten: it marks the instance as one that was stored
+	// and is now deleted. If the caller still holds it when it next saves, it is
+	// "gone" and stays deleted, never taken for a new instance and inserted again.
+	// A different instance created later under the title has no base and is new.
 	return nil
 }
 

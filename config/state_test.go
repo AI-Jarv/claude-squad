@@ -19,6 +19,8 @@ func statePathForTest(t *testing.T) string {
 	dir, err := GetConfigDir()
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(dir, 0o755))
+	dir, err = filepath.EvalSymlinks(dir)
+	require.NoError(t, err)
 	return filepath.Join(dir, StateFileName)
 }
 
@@ -289,4 +291,9 @@ func TestASymlinkedStateFileIsWrittenThroughTheLink(t *testing.T) {
 	data, err := os.ReadFile(target)
 	require.NoError(t, err)
 	assert.Contains(t, string(data), `"help_screens_seen": 3`)
+
+	// The lock is beside the real file, so a second path to the same file (another
+	// link, from another config directory) takes the same lock.
+	assert.FileExists(t, target+".lock")
+	assert.NoFileExists(t, filepath.Join(filepath.Dir(path), LockFileName))
 }
