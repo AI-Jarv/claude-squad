@@ -70,6 +70,9 @@ type home struct {
 	// session to the real terminal and bubbletea reports no change when it ends, so the
 	// sizes are put back from this, at once, when an attach returns.
 	lastWindowSize tea.WindowSizeMsg
+	// attached is the instance the user is attached to, if any. Another process may
+	// remove or change it meanwhile; the list is not changed under the attach.
+	attached *session.Instance
 
 	// storage is the interface for saving/loading data to/from the app's state
 	storage *session.Storage
@@ -206,6 +209,7 @@ func (m *home) Init() tea.Cmd {
 			return previewTickMsg{}
 		},
 		tickUpdateMetadataCmd(m.snapshotActiveInstances(), m.list.GetSelectedInstance()),
+		storeTickCmd(),
 	)
 }
 
@@ -222,6 +226,11 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return previewTickMsg{}
 			},
 		)
+	case storeTickMsg:
+		if m.reloadStored() {
+			return m, tea.Batch(tea.WindowSize(), m.instanceChanged(), storeTickCmd())
+		}
+		return m, storeTickCmd()
 	case keyupMsg:
 		m.menu.ClearKeydown()
 		return m, nil
@@ -860,8 +869,10 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 		// Terminal tab: attach to terminal session
 		if m.tabbedWindow.IsInTerminalTab() {
 			m.showHelpScreen(helpTypeInstanceAttach{}, func() {
+				m.attached = selected
 				ch, err := m.tabbedWindow.AttachTerminal()
 				if err != nil {
+					m.attached = nil
 					m.handleError(err)
 					return
 				}
@@ -873,8 +884,10 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 		}
 		// Show help screen before attaching
 		m.showHelpScreen(helpTypeInstanceAttach{}, func() {
+			m.attached = selected
 			ch, err := m.list.Attach()
 			if err != nil {
+				m.attached = nil
 				m.handleError(err)
 				return
 			}
@@ -892,6 +905,7 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 // real terminal, so put them back to the sizes of the panes, and show the instance live.
 func (m *home) afterAttach() {
 	m.state = stateDefault
+	m.attached = nil
 	// The terminal may have been resized during the attach: ask it, and use the last
 	// reported size only when it cannot be asked (as under test).
 	if w, h, err := term.GetSize(int(os.Stdout.Fd())); err == nil && w > 0 && h > 0 {

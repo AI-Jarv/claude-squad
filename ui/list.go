@@ -392,6 +392,54 @@ func (l *List) KillInstance(target *session.Instance) {
 	}
 }
 
+// RemoveInstance takes the instance out of the list without touching its session,
+// worktree or branch: it is for an instance another process has already removed. If it
+// was selected, the selection moves to the agent that took its place, or to the one
+// before it at the end of the list; otherwise the same agent stays selected. It reports
+// whether the instance was in the list.
+func (l *List) RemoveInstance(target *session.Instance) bool {
+	for i, item := range l.items {
+		if item != target {
+			continue
+		}
+		if repoName, err := item.RepoName(); err == nil {
+			l.rmRepo(repoName)
+		}
+		l.items = append(l.items[:i], l.items[i+1:]...)
+		switch {
+		case i < l.selectedIdx:
+			l.selectedIdx--
+		case l.selectedIdx >= len(l.items):
+			l.selectedIdx = len(l.items) - 1
+		}
+		if l.selectedIdx < 0 {
+			l.selectedIdx = 0
+		}
+		l.ensureVisible()
+		return true
+	}
+	return false
+}
+
+// ReplaceInstance puts replacement in the place of old, keeping its row, the selection
+// and the scroll position. It reports whether old was in the list.
+func (l *List) ReplaceInstance(old, replacement *session.Instance) bool {
+	for i, item := range l.items {
+		if item != old {
+			continue
+		}
+		if repoName, err := item.RepoName(); err == nil {
+			l.rmRepo(repoName)
+		}
+		l.items[i] = replacement
+		if repoName, err := replacement.RepoName(); err == nil {
+			l.addRepo(repoName)
+		}
+		return true
+	}
+	return false
+}
+
 func (l *List) Attach() (chan struct{}, error) {
 	targetInstance := l.items[l.selectedIdx]
 	return targetInstance.Attach()

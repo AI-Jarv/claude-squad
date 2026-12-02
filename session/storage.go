@@ -151,6 +151,11 @@ type Storage struct {
 	// find the fields this process has changed.
 	mu   sync.Mutex
 	base map[string]InstanceData
+
+	// stamp is the stamp of the state file at the last External check that read it;
+	// see External. Guarded by mu.
+	stamp    config.Stamp
+	hasStamp bool
 }
 
 // NewStorage creates a new storage instance
