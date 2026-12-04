@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -308,4 +309,31 @@ sleep 60
 		assert.Equal(t, 1, code, errOut)
 		assert.NotContains(t, w.sessions(), "blank")
 	})
+}
+
+func TestConfiguredTwentyLaneLimitAtTheNativeEntryPoint(t *testing.T) {
+	w := newWorld(t, "xterm-256color", true)
+	cfg := filepath.Join(w.home, ".claude-squad", "config.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfg), 0700))
+	writeLimit := func(limit int) {
+		require.NoError(t, os.WriteFile(cfg, []byte(fmt.Sprintf(`{"max_instances":%d,"default_program":"sleep 120","branch_prefix":"fixture/"}`, limit)), 0600))
+	}
+	writeLimit(20)
+	for n := 1; n <= 20; n++ {
+		_, errText, _, code := w.run("--title", fmt.Sprintf("lane-%02d", n))
+		require.Equal(t, 0, code, errText)
+	}
+	_, errText, _, code := w.run("--title", "one-too-many")
+	require.Equal(t, 1, code)
+	require.Contains(t, errText, "at most 20")
+	writeLimit(10)
+	_, errText, _, code = w.run("--title", "still-full")
+	require.Equal(t, 1, code)
+	require.Contains(t, errText, "at most 10")
+	sessions, err := exec.Command("tmux", "list-sessions", "-F", "#{session_name}").Output()
+	require.NoError(t, err)
+	require.Len(t, strings.Fields(string(sessions)), 20)
+	worktrees, err := exec.Command("git", "worktree", "list", "--porcelain").Output()
+	require.NoError(t, err)
+	require.Equal(t, 21, strings.Count(string(worktrees), "worktree "))
 }

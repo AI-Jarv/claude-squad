@@ -1,7 +1,6 @@
 package main
 
 import (
-	"claude-squad/app"
 	"claude-squad/config"
 	"claude-squad/log"
 	"claude-squad/session"
@@ -89,6 +88,7 @@ type newSummary struct {
 // newDeps are what `new` needs from outside, so that its exit codes can be tested
 // without a tmux server or a repository.
 type newDeps struct {
+	config *config.Config
 	// create reserves, creates, starts and saves the instance (session.CreateInstance).
 	create func(opts session.CreateOptions) (newAgent, error)
 	// program resolves the --program value: a profile name or a command.
@@ -203,10 +203,10 @@ func runNew(o newOptions, path string, d newDeps) (err error) {
 			Program: program,
 			Branch:  o.branch,
 		},
-		Limit: app.GlobalInstanceLimit,
+		Limit: d.config.InstanceLimit(),
 	})
 	if err != nil {
-		return &exitError{exitFailed, describeCreateError(err)}
+		return &exitError{exitFailed, describeCreateError(err, d.config.InstanceLimit())}
 	}
 	created = true
 	// This process is about to exit, not to keep the session: let go of it, and of
@@ -253,7 +253,7 @@ func runNew(o newOptions, path string, d newDeps) (err error) {
 }
 
 // describeCreateError adds to each refusal the way out of it.
-func describeCreateError(err error) error {
+func describeCreateError(err error, limit int) error {
 	switch {
 	case errors.Is(err, session.ErrTitleExists):
 		return fmt.Errorf("not created: %w (choose another --title)", err)
@@ -262,7 +262,7 @@ func describeCreateError(err error) error {
 	case errors.Is(err, git.ErrBranchExists):
 		return fmt.Errorf("not created: %w (pass --branch to use an existing branch)", err)
 	case errors.Is(err, session.ErrInstanceLimit):
-		return fmt.Errorf("not created: %w (at most %d)", err, app.GlobalInstanceLimit)
+		return fmt.Errorf("not created: %w (at most %d)", err, limit)
 	}
 	return fmt.Errorf("not created: %w", err)
 }
@@ -333,6 +333,7 @@ Exit status:
 			}
 			cfg := config.LoadConfig()
 			return runNew(o, path, newDeps{
+				config: cfg,
 				create: func(opts session.CreateOptions) (newAgent, error) {
 					inst, err := session.CreateInstance(storage, opts)
 					if err != nil {
