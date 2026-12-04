@@ -79,10 +79,11 @@ type newAgent interface {
 }
 
 type newSummary struct {
-	Title    string `json:"title"`
-	Session  string `json:"session"`
-	Branch   string `json:"branch"`
-	Worktree string `json:"worktree"`
+	Title     string `json:"title"`
+	Session   string `json:"session"`
+	Branch    string `json:"branch"`
+	Worktree  string `json:"worktree"`
+	CreatedAt string `json:"created_at,omitempty"`
 }
 
 // newDeps are what `new` needs from outside, so that its exit codes can be tested
@@ -100,10 +101,11 @@ type instanceAgent struct{ *session.Instance }
 
 func (a instanceAgent) Summary() newSummary {
 	return newSummary{
-		Title:    a.Title,
-		Session:  tmux.SessionName(a.Title),
-		Branch:   a.Branch,
-		Worktree: a.ToInstanceData().Worktree.WorktreePath,
+		Title:     a.Title,
+		Session:   tmux.SessionName(a.Title),
+		Branch:    a.Branch,
+		Worktree:  a.ToInstanceData().Worktree.WorktreePath,
+		CreatedAt: a.CreatedAt.UTC().Format(time.RFC3339Nano),
 	}
 }
 
@@ -139,9 +141,9 @@ func (o newOptions) validate(readFile func(string) ([]byte, error)) (string, err
 		return "", errors.New("--ready-timeout must be a positive number of seconds")
 	}
 	switch o.agentKind {
-	case "", tmux.ProgramClaude, tmux.ProgramCodex, tmux.ProgramAider, tmux.ProgramGemini:
+	case "", tmux.ProgramClaude, tmux.ProgramCodex, tmux.ProgramAider, tmux.ProgramGemini, tmux.ProgramAntigravity:
 	default:
-		return "", fmt.Errorf("--agent-kind must be claude, codex, aider or gemini, not %q", o.agentKind)
+		return "", fmt.Errorf("--agent-kind must be claude, codex, aider, gemini or antigravity, not %q", o.agentKind)
 	}
 	prompt := o.prompt
 	if o.promptSet && strings.TrimSpace(prompt) == "" {
@@ -189,7 +191,7 @@ func runNew(o newOptions, path string, d newDeps) (err error) {
 	if prompt != "" && tmux.KindOf(program, o.agentKind) == "" && strings.ContainsAny(strings.TrimRight(prompt, "\r\n"), "\r\n") {
 		return &exitError{exitFailed, fmt.Errorf(
 			"not created: the prompt has several lines and the kind of agent (%q) is not known, "+
-				"so it could arrive as several messages (pass --agent-kind claude, codex, aider or gemini)", program)}
+				"so it could arrive as several messages (pass --agent-kind claude, codex, aider, gemini or antigravity)", program)}
 	}
 
 	// Steps 1 to 3: reserve, create and start, save the real state. Part 2's routine
@@ -347,7 +349,7 @@ Exit status:
 	f := cmd.Flags()
 	f.StringVar(&o.title, "title", "", "Title of the new agent (required)")
 	f.StringVar(&o.program, "program", "", "Command or profile name to run (default: the configured program)")
-	f.StringVar(&o.agentKind, "agent-kind", "", "What the program runs, if its name does not say (claude, codex, aider or gemini), for readiness detection")
+	f.StringVar(&o.agentKind, "agent-kind", "", "What the program runs, if its name does not say (claude, codex, aider, gemini or antigravity), for readiness detection")
 	f.StringVar(&o.branch, "branch", "", "Existing branch to work on (without it, a new branch is made)")
 	f.StringVar(&o.prompt, "prompt", "", "Prompt to send once the agent is ready")
 	f.StringVar(&o.promptFile, "prompt-file", "", "Read the prompt to send from this file")

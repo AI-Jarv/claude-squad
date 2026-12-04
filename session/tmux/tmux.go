@@ -25,9 +25,13 @@ const ProgramClaude = "claude"
 const ProgramAider = "aider"
 const ProgramGemini = "gemini"
 const ProgramCodex = "codex"
+const ProgramAntigravity = "antigravity"
 
 // TmuxSession represents a managed tmux session
 type TmuxSession struct {
+	generation string
+	send       *sendBinding
+
 	// Initialized by NewTmuxSession
 	//
 	// The name of the tmux session and the sanitized name used for tmux commands.
@@ -252,7 +256,11 @@ func (t *TmuxSession) start(workDir string, command string) error {
 	// Create a new detached tmux session and start the program in it. new-session
 	// prints the id of the session it made (-P -F): asking for the id by name
 	// afterwards would give the id of whichever session then holds the name.
-	cmd := withUsableTerm(exec.Command("tmux", "new-session", "-d", "-s", t.sanitizedName, "-c", workDir, "-P", "-F", sessionIDFormat, command))
+	args := []string{"new-session", "-d", "-s", t.sanitizedName, "-c", workDir, "-P", "-F", sessionIDFormat}
+	if t.generation != "" {
+		args = append(args, "-e", generationVar+"="+t.generation)
+	}
+	cmd := withUsableTerm(exec.Command("tmux", append(args, command)...))
 	// The pty factory leaves a stream that is already set, so this is read through
 	// a pipe that Wait drains, not from the pty.
 	var printed bytes.Buffer
@@ -382,7 +390,7 @@ func (t *TmuxSession) hasReadyPrompt(content string) bool {
 	switch t.programKind() {
 	case ProgramClaude:
 		return claudeReady(content)
-	case ProgramAider, ProgramGemini, ProgramCodex:
+	case ProgramAider, ProgramGemini, ProgramCodex, ProgramAntigravity:
 		return strings.HasSuffix(trimmed, ">")
 	default:
 		// Unknown CLI: no specific check, rely on stability fallback in WaitForCliReady
@@ -399,7 +407,7 @@ func (t *TmuxSession) SetKind(kind string) {
 
 func isKnownKind(kind string) bool {
 	switch kind {
-	case ProgramClaude, ProgramAider, ProgramGemini, ProgramCodex:
+	case ProgramClaude, ProgramAider, ProgramGemini, ProgramCodex, ProgramAntigravity:
 		return true
 	}
 	return false
@@ -544,7 +552,7 @@ func (t *TmuxSession) WaitReady(timeout time.Duration) ReadyState {
 	// that asks a question or offers numbered options is a start-up dialog, not an
 	// input box.
 	switch t.programKind() {
-	case ProgramAider, ProgramGemini, ProgramCodex:
+	case ProgramAider, ProgramGemini, ProgramCodex, ProgramAntigravity:
 		guarded = true
 	}
 	deadline := time.Now().Add(timeout)
@@ -564,7 +572,7 @@ func (t *TmuxSession) WaitReady(timeout time.Duration) ReadyState {
 			log.InfoLog.Printf("WaitForCliReady: session %s ended while waiting", t.sanitizedName)
 			return SessionGone
 		}
-		if err != nil || strings.TrimSpace(content) == "" || (known && !t.hasReadyPrompt(content)) ||
+		if err != nil || strings.TrimSpace(content) == "" || (t.send != nil && !t.sendReady(content)) || (known && !t.hasReadyPrompt(content)) ||
 			(guarded && showsChoicePrompt(stripANSI(content))) {
 			// A failed, blank, or prompt-less capture is not a settled input surface.
 			prevContent, stableSince = "", time.Time{}
@@ -639,16 +647,22 @@ func (t *TmuxSession) SubmitPrompt(text string) (confirmed bool, err error) {
 	if strings.TrimSpace(text) == "" {
 		return false, errors.New("prompt is empty")
 	}
-	buffer := fmt.Sprintf("%s-%d-%d", t.sanitizedName, os.Getpid(), time.Now().UnixNano())
+	buffer := fmt.Sprintf("cs-%d-%d", os.Getpid(), time.Now().UnixNano())
 
 	load := exec.Command("tmux", "load-buffer", "-b", buffer, "-")
 	load.Stdin = strings.NewReader(text)
 	if err := t.runWithMessage(load); err != nil {
 		return false, fmt.Errorf("error loading the prompt into a tmux buffer (nothing was pasted): %w", err)
 	}
+	if t.send != nil {
+		fresh, err := t.CapturePaneContent()
+		if err != nil || !t.sendReady(fresh) {
+			_ = t.cmdExec.Run(exec.Command("tmux", "delete-buffer", "-b", buffer))
+			return false, ErrTargetNotIdle
+		}
+	}
 	// -d removes the buffer once pasted; if the paste fails, remove it here.
-	paste := exec.Command("tmux", "paste-buffer", "-p", "-d", "-b", buffer, "-t", t.exactTarget()+":")
-	if err := t.runWithMessage(paste); err != nil {
+	if err := t.inputCommand("paste-buffer", "-p", "-d", "-b", buffer); err != nil {
 		_ = t.cmdExec.Run(exec.Command("tmux", "delete-buffer", "-b", buffer))
 		return false, fmt.Errorf("error pasting the prompt: %w", err)
 	}
@@ -684,7 +698,10 @@ func (t *TmuxSession) SubmitPrompt(text string) (confirmed bool, err error) {
 	}
 	wasBusy := claudeBusy(pastedScreen)
 
-	if err := t.runWithMessage(exec.Command("tmux", "send-keys", "-t", t.exactTarget()+":", "Enter")); err != nil {
+	if t.send != nil && claude && (!seenInBox || wasBusy) {
+		return false, errors.New("target no longer shows its pasted input; Enter withheld")
+	}
+	if err := t.inputCommand("send-keys", "Enter"); err != nil {
 		return false, fmt.Errorf("prompt pasted, but Enter could not be sent: %w", err)
 	}
 
@@ -1086,7 +1103,7 @@ func (t *TmuxSession) DoesSessionExist() bool {
 // CapturePaneContent captures the content of the tmux pane
 func (t *TmuxSession) CapturePaneContent() (string, error) {
 	// Add -e flag to preserve escape sequences (ANSI color codes)
-	cmd := exec.Command("tmux", "capture-pane", "-p", "-e", "-J", "-t", t.exactTarget()+":")
+	cmd := exec.Command("tmux", "capture-pane", "-p", "-e", "-J", "-t", t.captureTarget())
 	output, err := t.cmdExec.Output(cmd)
 	if err != nil {
 		return "", fmt.Errorf("error capturing pane content: %v", err)

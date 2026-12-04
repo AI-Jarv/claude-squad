@@ -159,7 +159,7 @@ func TestNewMultiLinePromptToUnknownKindIsRefusedBeforeCreation(t *testing.T) {
 	assert.Equal(t, 0, exitCode(runNew(withPrompt(opts(), "one\n"), "/repo", h.deps())))
 
 	// A kind given with --agent-kind, or read from the program, takes several lines.
-	for _, kind := range []string{"claude", "codex", "aider", "gemini"} {
+	for _, kind := range []string{"claude", "codex", "aider", "gemini", "antigravity"} {
 		h = &harness{agent: &fakeAgent{state: tmux.Ready}}
 		o := withPrompt(opts(), "one\ntwo")
 		o.agentKind = kind
@@ -288,7 +288,7 @@ func TestNewArgumentHandling(t *testing.T) {
 		require.NoError(t, runNew(o, "/repo", h.deps()))
 		var s newSummary
 		require.NoError(t, json.Unmarshal(h.out.Bytes(), &s))
-		assert.Equal(t, newSummary{"lane", "claudesquad_lane", "b/lane", "/wt/lane"}, s)
+		assert.Equal(t, newSummary{Title: "lane", Session: "claudesquad_lane", Branch: "b/lane", Worktree: "/wt/lane"}, s)
 		assert.Equal(t, 1, strings.Count(h.out.String(), "\n"))
 	})
 }
