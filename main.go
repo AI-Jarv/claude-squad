@@ -149,6 +149,9 @@ command exits non-zero.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			log.Initialize(false)
 			defer log.Close()
+			if cmd.Flags().Changed("title") || cmd.Flags().Changed("created-at") {
+				return requestedLifecycle(cmd, "recover")
+			}
 
 			// Strict: a state file that cannot be read is a failure, not "no instances".
 			state, err := config.LoadStateStrict()
@@ -176,7 +179,7 @@ command exits non-zero.`,
 			var dead []session.InstanceData
 
 			for _, data := range instancesData {
-				if data.Status == session.Paused {
+				if data.Status == session.Paused || data.Creating || data.Held {
 					continue
 				}
 				if session.IsRecoverable(data) {
@@ -230,42 +233,15 @@ command exits non-zero.`,
 			// Only the recovered entries are rewritten. Everything else in the list stays
 			// exactly as stored: an instance that fails to recover is left for another
 			// attempt, and no other instance is loaded, so nothing else is attached to.
-			var recovered []session.InstanceData
 			failed := 0
 			for _, data := range recoverable {
-				instance, err := session.RecoverInstance(data)
+				result, err := controlLane(data.Title, data.CreatedAt, "global")
 				if err != nil {
 					fmt.Printf("  ✗ Failed to recover %s: %v\n", data.Title, err)
 					failed++
 					continue
 				}
-				recovered = append(recovered, instance.ToInstanceData())
-				fmt.Printf("  ✓ Recovered %s\n", data.Title)
-			}
-
-			if len(recovered) > 0 {
-				missing, replaced, err := storage.UpdateInstancesData(recovered)
-				if err != nil {
-					return fmt.Errorf("failed to save instances: %w", err)
-				}
-				// Deleted and created again under the same name by another writer: the
-				// session of that name now belongs to the new instance. Leave it alone.
-				for _, title := range replaced {
-					fmt.Printf("  ⚠ %s was replaced by another instance of that name during recovery; not touched\n", title)
-				}
-				// Deleted by another writer while it was being restarted: it stays deleted,
-				// so stop the session that was just started for it.
-				for _, title := range missing {
-					fmt.Printf("  ⚠ %s was removed from the list during recovery; stopping its session\n", title)
-					for _, d := range recovered {
-						if d.Title == title {
-							if err := tmux.NewTmuxSession(d.Title, d.Program).Close(); err != nil {
-								fmt.Printf("  ✗ Failed to stop %s: %v\n", title, err)
-								failed++
-							}
-						}
-					}
-				}
+				fmt.Printf("  %s: %s\n", data.Title, result)
 			}
 			if failed > 0 {
 				return fmt.Errorf("%d instance(s) could not be recovered; they are unchanged in the list", failed)
@@ -306,7 +282,10 @@ func init() {
 	rootCmd.AddCommand(debugCmd)
 	rootCmd.AddCommand(versionCmd)
 	rootCmd.AddCommand(resetCmd)
+	lifecycleFlags(recoverCmd)
+	recoverCmd.Args = cobra.NoArgs
 	rootCmd.AddCommand(recoverCmd)
+	rootCmd.AddCommand(newHoldCmd())
 	rootCmd.AddCommand(newCmd)
 	rootCmd.AddCommand(newSendCmd())
 }

@@ -66,6 +66,7 @@ type Instance struct {
 	// still creating it: what it holds is the reservation, not the instance's real
 	// state (see StartNewInstance and Storage.Refresh).
 	creating bool
+	held     bool
 	// tmuxSession is the tmux session for the instance.
 	tmuxSession *tmux.TmuxSession
 	// gitWorktree is the git worktree for the instance.
@@ -86,6 +87,7 @@ func (i *Instance) ToInstanceData() InstanceData {
 		Program:   i.Program,
 		AutoYes:   i.AutoYes,
 		Creating:  i.creating,
+		Held:      i.held,
 	}
 
 	// Only include worktree data if gitWorktree is initialized
@@ -142,6 +144,7 @@ func FromInstanceData(data InstanceData) (*Instance, error) {
 	if instance.Paused() {
 		instance.started = true
 		instance.creating = data.Creating
+		instance.held = data.Held
 		instance.tmuxSession = tmux.NewTmuxSession(instance.Title, instance.Program)
 		instance.tmuxSession.SetGeneration(instance.CreatedAt)
 	} else {
@@ -200,8 +203,16 @@ func RecoverInstance(data InstanceData) (*Instance, error) {
 	return instance, nil
 }
 
+// AbortRecovery removes only the native session created by this recovery operation.
+func (i *Instance) AbortRecovery() error {
+	return i.tmuxSession.CloseCreated()
+}
+
 // IsRecoverable checks if an instance can be recovered: worktree exists but tmux is dead.
 func IsRecoverable(data InstanceData) bool {
+	if data.Creating || data.Held || data.Status == Paused {
+		return false
+	}
 	// Check if worktree directory exists
 	if _, err := os.Stat(data.Worktree.WorktreePath); os.IsNotExist(err) {
 		return false
@@ -685,6 +696,9 @@ func (i *Instance) stopTmuxForPause() []error {
 
 // Resume recreates the worktree and restarts the tmux session
 func (i *Instance) Resume() error {
+	if i.held {
+		return errors.New("this worktree is on hold; resume it with recover --title")
+	}
 	if !i.started {
 		return fmt.Errorf("cannot resume instance that has not been started")
 	}
