@@ -142,6 +142,19 @@ func TestNewInstanceGoesThroughTheSharedRoutine(t *testing.T) {
 	assert.Len(t, storedInstances(t), 1)
 	assert.Equal(t, 1, f.newSessions, "nothing may be made for a refused name")
 	assert.Contains(t, h.errBox.String(), "already exists")
+	h.appConfig.MaxInstances = 1
+	h.state = stateDefault
+	over := nameAndStart("second")
+	require.ErrorIs(t, over.err, session.ErrInstanceLimit)
+	h.Update(over)
+	require.Len(t, storedInstances(t), 1)
+	h.appConfig.MaxInstances = 2
+	h.state = stateDefault
+	second := nameAndStart("second")
+	require.NoError(t, second.err)
+	h.Update(second)
+	require.Len(t, storedInstances(t), 2)
+
 }
 
 // Another process reserved "busy" and is creating it, or died doing so; this

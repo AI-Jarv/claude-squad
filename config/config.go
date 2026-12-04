@@ -13,8 +13,9 @@ import (
 )
 
 const (
-	ConfigFileName = "config.json"
-	defaultProgram = "claude"
+	ConfigFileName       = "config.json"
+	DefaultInstanceLimit = 10
+	defaultProgram       = "claude"
 )
 
 // GetConfigDir returns the path to the application's configuration directory
@@ -34,6 +35,8 @@ type Profile struct {
 
 // Config represents the application configuration
 type Config struct {
+	// MaxInstances bounds new registrations in this Squad installation. Existing lanes retain their state.
+	MaxInstances int `json:"max_instances,omitempty"`
 	// DefaultProgram is the default program to run in new instances
 	DefaultProgram string `json:"default_program"`
 	// AutoYes is a flag to automatically accept all prompts.
@@ -44,6 +47,14 @@ type Config struct {
 	BranchPrefix string `json:"branch_prefix"`
 	// Profiles is a list of named program profiles.
 	Profiles []Profile `json:"profiles,omitempty"`
+}
+
+// InstanceLimit keeps the original limit for existing configurations and invalid nonpositive values.
+func (c *Config) InstanceLimit() int {
+	if c == nil || c.MaxInstances <= 0 {
+		return DefaultInstanceLimit
+	}
+	return c.MaxInstances
 }
 
 // GetProgram returns the program to run. If Profiles is non-empty and

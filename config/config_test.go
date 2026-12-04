@@ -303,3 +303,15 @@ func TestSaveConfig(t *testing.T) {
 		assert.Equal(t, testConfig.BranchPrefix, loadedConfig.BranchPrefix)
 	})
 }
+
+func TestInstanceLimitPreservesLegacyAndNonpositiveSettings(t *testing.T) {
+	for _, input := range []int{-1, 0} {
+		c := &Config{MaxInstances: input}
+		if c.InstanceLimit() != 10 {
+			t.Fatalf("max_instances=%d changed the default", input)
+		}
+	}
+	if (&Config{MaxInstances: 20}).InstanceLimit() != 20 {
+		t.Fatal("configured limit was lost")
+	}
+}

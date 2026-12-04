@@ -158,6 +158,9 @@ Each profile has two fields:
 
 If no profiles are defined, Claude Squad uses `default_program` directly as the launch command (the default is `claude`).
 
+The optional positive integer `max_instances` in `~/.claude-squad/config.json` sets how many registered instances this installation can hold. The default is 10. For example, set `"max_instances": 20` alongside the existing settings to allow twenty lanes. Both the dashboard and `new` check this value when adding an instance. Lowering it preserves every registered lane and its worktree. A new CLI invocation reads the updated file; reopen an existing dashboard to load it.
+
+
 ### FAQs
 
 #### Failed to start new session
