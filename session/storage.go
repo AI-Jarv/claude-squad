@@ -26,6 +26,8 @@ type InstanceData struct {
 	// Creating marks a reservation: the entry StartNewInstance stores before it
 	// creates anything, and replaces with the real state when it has finished.
 	Creating bool `json:"creating,omitempty"`
+	// Held is an operator hold that preserves the worktree for an exact-title recovery.
+	Held bool `json:"held,omitempty"`
 
 	Program   string          `json:"program"`
 	Worktree  GitWorktreeData `json:"worktree"`
@@ -116,6 +118,10 @@ func mergeRow(base *InstanceData, mine, theirs InstanceData) InstanceData {
 	}
 	if mine.Creating != base.Creating {
 		out.Creating, changed = mine.Creating, changed || mine.Creating != theirs.Creating
+	}
+	// Observations from an already open dashboard cannot lift an operator hold.
+	if theirs.Held {
+		out.Status = Paused
 	}
 	if mine.Program != base.Program {
 		out.Program, changed = mine.Program, changed || mine.Program != theirs.Program
@@ -440,8 +446,28 @@ func (s *Storage) storedRow(held InstanceData) (*InstanceData, error) {
 // name follows from the title, so after that a session of the name is not this
 // instance's, and the caller must not kill, attach to or start one for it.
 func (s *Storage) CheckHeld(instance *Instance) error {
-	_, err := s.storedRow(instance.ToInstanceData())
+	row, err := s.storedRow(instance.ToInstanceData())
+	if err == nil && row.Held {
+		return errors.New("this worktree is on hold; resume it with recover --title")
+	}
 	return err
+}
+
+// ChangeDashboardState serializes pause and resume with targeted send, hold and
+// recovery. An open dashboard cannot remove or restart a newly held worktree.
+func (s *Storage) ChangeDashboardState(instance *Instance, change func() error) error {
+	unlock, err := config.LockDelivery(tmux.SessionName(instance.Title))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := s.CheckHeld(instance); err != nil {
+		return err
+	}
+	if err := change(); err != nil {
+		return err
+	}
+	return s.UpdateInstance(instance)
 }
 
 // LoadInstancesRaw loads instance data without starting them.

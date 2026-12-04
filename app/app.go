@@ -789,12 +789,9 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 		m.showHelpScreen(helpTypeInstanceCheckout{}, func() {
 			// Pausing kills the tmux session of the instance's name. If another
 			// writer has removed or replaced the instance, that session is not its.
-			if err := m.storage.CheckHeld(selected); err != nil {
+			if err := m.storage.ChangeDashboardState(selected, selected.Pause); err != nil {
 				m.handleError(err)
 				return
-			}
-			if err := selected.Pause(); err != nil {
-				m.handleError(err)
 			}
 			m.tabbedWindow.CleanupTerminalForInstance(selected.Title)
 			m.instanceChanged()
@@ -831,10 +828,7 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 		}
 		// Resuming attaches to, or starts, the tmux session of the instance's name:
 		// not for an instance another writer has removed or replaced.
-		if err := m.storage.CheckHeld(selected); err != nil {
-			return m, m.handleError(err)
-		}
-		if err := selected.Resume(); err != nil {
+		if err := m.storage.ChangeDashboardState(selected, selected.Resume); err != nil {
 			return m, m.handleError(err)
 		}
 		return m, tea.WindowSize()

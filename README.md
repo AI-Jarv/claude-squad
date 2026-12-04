@@ -61,6 +61,12 @@ Exit 0 means the agent UI confirmed submission. An application-level read receip
 
 The command checks the instance birth time attached by `new` or recovery and locks concurrent sends to its tmux pane. Sessions created by older binaries lack that binding. Their next normal recovery establishes it. The send command never starts or resumes them.
 
+### Hold and recover one agent
+
+`cs-new hold --title lane` records a durable hold and stops the registered native session. The worktree, uncommitted files and branch stay in place. If the command is interrupted, run it again to finish the hold.
+
+`cs-new recover --title lane` restarts a held or crashed instance in the same verified checkout. Both commands accept `--created-at` from the original creation receipt. A global `recover` skips operator holds. A dashboard pause still uses dashboard resume. A live session created by an older binary needs its next normal restart before an operator can hold it by generation.
+
 ### Usage
 
 ```
