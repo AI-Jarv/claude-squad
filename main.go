@@ -308,6 +308,7 @@ func init() {
 	rootCmd.AddCommand(resetCmd)
 	rootCmd.AddCommand(recoverCmd)
 	rootCmd.AddCommand(newCmd)
+	rootCmd.AddCommand(newSendCmd())
 }
 
 func main() {

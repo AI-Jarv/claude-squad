@@ -143,6 +143,7 @@ func FromInstanceData(data InstanceData) (*Instance, error) {
 		instance.started = true
 		instance.creating = data.Creating
 		instance.tmuxSession = tmux.NewTmuxSession(instance.Title, instance.Program)
+		instance.tmuxSession.SetGeneration(instance.CreatedAt)
 	} else {
 		if err := instance.Start(false); err != nil {
 			return nil, err
@@ -183,6 +184,7 @@ func RecoverInstance(data InstanceData) (*Instance, error) {
 	}
 
 	instance.tmuxSession = tmux.NewTmuxSession(instance.Title, data.Program)
+	instance.tmuxSession.SetGeneration(instance.CreatedAt)
 
 	// Start a new tmux session in the existing worktree directory. StartContinue asks a
 	// program with a known continue flag (claude) to pick up its most recent conversation
@@ -282,6 +284,7 @@ func (i *Instance) Start(firstTimeSetup bool) error {
 		tmuxSession = tmux.NewTmuxSession(i.Title, i.Program)
 	}
 	i.tmuxSession = tmuxSession
+	i.tmuxSession.SetGeneration(i.CreatedAt)
 
 	// StartNewInstance has already planned the worktree, to reserve it in the list.
 	if firstTimeSetup && i.gitWorktree == nil {

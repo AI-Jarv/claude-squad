@@ -49,6 +49,18 @@ curl -fsSL https://raw.githubusercontent.com/smtg-ai/claude-squad/main/install.s
 - [tmux](https://github.com/tmux/tmux/wiki/Installing)
 - [gh](https://cli.github.com/)
 
+### Send a follow-up to an existing agent
+
+Use the exact registered title. A launcher such as `pool-agent` also needs its provider's `--agent-kind`. For queued delivery, pass the `created_at` from the original `new --json` result so a later instance with the same title cannot receive the message.
+
+```sh
+cs-new send --title jarvis-pilot --agent-kind claude --created-at "$created_at" --prompt-file message.txt
+```
+
+Exit 0 means the agent UI confirmed submission. An application-level read receipt comes from the PM. Exit 1 reports invalid input or a missing or ambiguous registration. Exit 2 leaves the message unsent when the target is paused, busy, unbound or unavailable. Exit 3 means the prompt may already be in the input box or submitted. Check the PM's receipt before retrying. Providers with a weak submission signal, including Antigravity, return 3 after an unconfirmed paste.
+
+The command checks the instance birth time attached by `new` or recovery and locks concurrent sends to its tmux pane. Sessions created by older binaries lack that binding. Their next normal recovery establishes it. The send command never starts or resumes them.
+
 ### Usage
 
 ```
