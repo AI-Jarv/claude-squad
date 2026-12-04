@@ -5,13 +5,38 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 )
 
+const executionVar = "CS_EXECUTION_ID"
+
+var executionIDPattern = regexp.MustCompile("^[0-9a-f]{64}$")
+
+func ValidExecutionID(value string) bool {
+	return executionIDPattern.MatchString(value)
+}
+
+func (t *TmuxSession) SetExecutionID(value string) error {
+	if !ValidExecutionID(value) {
+		return errors.New("invalid execution identity")
+	}
+	t.executionID = value
+	return nil
+}
+
 // ObserveGeneration returns the native id of the exact generation or an empty id
 // for a missing session. A failed inspection is never treated as a successful hold.
 func (t *TmuxSession) ObserveGeneration(birth time.Time) (string, error) {
+	return t.ObserveExecution(birth, "")
+}
+
+// ObserveExecution additionally requires a matching execution when the caller supplies one.
+func (t *TmuxSession) ObserveExecution(birth time.Time, executionID string) (string, error) {
+	if executionID != "" && !ValidExecutionID(executionID) {
+		return "", errors.New("invalid execution identity")
+	}
 	probe := exec.Command("tmux", "has-session", "-t", t.exactTarget())
 	probe.Env = append(os.Environ(), "LC_ALL=C")
 	if _, err := t.cmdExec.Output(probe); err != nil {
@@ -25,12 +50,21 @@ func (t *TmuxSession) ObserveGeneration(birth time.Time) (string, error) {
 		}
 		return "", fmt.Errorf("cannot inspect native session: %w", err)
 	}
-	out, err := t.cmdExec.Output(exec.Command("tmux", "display-message", "-p", "-t", t.exactTarget()+":",
-		"#{session_id} #{pid} #{start_time} #{"+generationVar+"} #{session_windows} #{window_panes}"))
+	format := "#{session_id} #{pid} #{start_time} #{" + generationVar + "} #{session_windows} #{window_panes}"
+	if executionID != "" {
+		format += " #{" + executionVar + "}"
+	}
+	out, err := t.cmdExec.Output(exec.Command("tmux", "display-message", "-p", "-t", t.exactTarget()+":", format))
 	if err != nil {
 		return "", err
 	}
 	f := strings.Fields(string(out))
+	if executionID != "" {
+		if len(f) != 7 || f[6] != executionID {
+			return "", errors.New("native session belongs to a different execution")
+		}
+		f = f[:6]
+	}
 	if len(f) != 6 || !sessionIDRegex.MatchString(f[0]) || !decimalID.MatchString(f[1]) || !decimalID.MatchString(f[2]) ||
 		birth.IsZero() || f[3] != birth.UTC().Format(time.RFC3339Nano) || f[4] != "1" || f[5] != "1" {
 		return "", errors.New("native session does not match the saved single-pane generation")

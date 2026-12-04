@@ -67,6 +67,8 @@ The command checks the instance birth time attached by `new` or recovery and loc
 
 `cs-new recover --title lane` restarts a held or crashed instance in the same verified checkout. Both commands accept `--created-at` from the original creation receipt. A global `recover` skips operator holds. A dashboard pause still uses dashboard resume. A live session created by an older binary needs its next normal restart before an operator can hold it by generation.
 
+An orchestrator can call targeted recovery with both the original `--created-at` timestamp and `--execution-id` set to its 64-character lowercase hexadecimal execution identifier. A new native session receives `CS_EXECUTION_ID` at creation. If the exact instance is already running, the supplied identifier must match that live session. The identifier is public correlation metadata. Keep authorization, admission and the durable one-dispatch decision in the caller. Acknowledgement loss or a missing native session alone cannot prove that an earlier run never started.
+
 ### Usage
 
 ```

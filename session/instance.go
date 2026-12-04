@@ -160,6 +160,11 @@ func FromInstanceData(data InstanceData) (*Instance, error) {
 // without requiring the old tmux session to be alive. For Claude programs, it appends
 // --resume to pick up the previous conversation.
 func RecoverInstance(data InstanceData) (*Instance, error) {
+	return RecoverInstanceForExecution(data, "")
+}
+
+// RecoverInstanceForExecution puts a caller's optional identity on this new tmux session only.
+func RecoverInstanceForExecution(data InstanceData, executionID string) (*Instance, error) {
 	instance := &Instance{
 		Title:     data.Title,
 		Path:      data.Path,
@@ -188,6 +193,11 @@ func RecoverInstance(data InstanceData) (*Instance, error) {
 
 	instance.tmuxSession = tmux.NewTmuxSession(instance.Title, data.Program)
 	instance.tmuxSession.SetGeneration(instance.CreatedAt)
+	if executionID != "" {
+		if err := instance.tmuxSession.SetExecutionID(executionID); err != nil {
+			return nil, err
+		}
+	}
 
 	// Start a new tmux session in the existing worktree directory. StartContinue asks a
 	// program with a known continue flag (claude) to pick up its most recent conversation

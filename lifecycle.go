@@ -47,7 +47,14 @@ func requestedLifecycle(cmd *cobra.Command, operation string) error {
 			return errors.New("invalid --created-at generation")
 		}
 	}
-	result, err := controlLane(title, expected, operation)
+	var executionID string
+	if cmd.Flags().Changed("execution-id") {
+		executionID, _ = cmd.Flags().GetString("execution-id")
+		if operation != "recover" || expected.IsZero() || !tmux.ValidExecutionID(executionID) {
+			return errors.New("--execution-id requires an exact birth and a 64-character lowercase hexadecimal identity")
+		}
+	}
+	result, err := controlExecution(title, expected, operation, executionID)
 	if err == nil {
 		_, err = fmt.Fprintln(cmd.OutOrStdout(), result)
 	}
@@ -97,6 +104,13 @@ func verifiedWorktree(row *session.InstanceData) error {
 }
 
 func controlLane(title string, expected time.Time, operation string) (string, error) {
+	return controlExecution(title, expected, operation, "")
+}
+
+func controlExecution(title string, expected time.Time, operation, executionID string) (string, error) {
+	if executionID != "" && (operation != "recover" || expected.IsZero() || !tmux.ValidExecutionID(executionID)) {
+		return "", errors.New("invalid targeted execution binding")
+	}
 	unlock, err := config.LockDelivery(tmux.SessionName(title))
 	if err != nil {
 		return "", err
@@ -136,7 +150,7 @@ func controlLane(title string, expected time.Time, operation string) (string, er
 			return nil
 		}
 		target := tmux.NewTmuxSession(row.Title, row.Program)
-		id, err := target.ObserveGeneration(row.CreatedAt)
+		id, err := target.ObserveExecution(row.CreatedAt, executionID)
 		if err != nil {
 			return err
 		}
@@ -159,7 +173,7 @@ func controlLane(title string, expected time.Time, operation string) (string, er
 			return err
 		}
 		if id == "" {
-			created, err = session.RecoverInstance(*row)
+			created, err = session.RecoverInstanceForExecution(*row, executionID)
 			if err != nil {
 				return err
 			}
