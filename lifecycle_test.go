@@ -146,6 +146,16 @@ func TestTargetedRecoveryExecutionIdentity(t *testing.T) {
 	same, err := target.ObserveExecution(birth, first)
 	require.NoError(t, err)
 	require.Equal(t, id, same)
+	// The registry can still name the right instance while its live pane carries a stale birth.
+	setBirth := func(stamp time.Time) {
+		require.NoError(t, exec.Command("tmux", "set-environment", "-t", "="+row.Session,
+			"CS_INSTANCE_BIRTH", stamp.UTC().Format(time.RFC3339Nano)).Run())
+	}
+	setBirth(birth.Add(time.Second))
+	_, err = controlExecution(row.Title, birth, "recover", first)
+	require.ErrorContains(t, err, "does not match the saved")
+	require.NoError(t, exec.Command("tmux", "has-session", "-t", "="+row.Session).Run())
+	setBirth(birth)
 	_, err = controlLane(row.Title, birth, "hold")
 	require.NoError(t, err)
 	_, err = controlExecution(row.Title, birth, "recover", other)
