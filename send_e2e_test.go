@@ -33,6 +33,9 @@ func TestTargetedFixtureProcess(t *testing.T) {
 			fmt.Printf("\033[2J\033[H\033[?2004hAntigravity\r\n%s\r\n> %s", footer, value)
 			return
 		}
+		if value == "" {
+			value = "\x1b[2mTry a follow-up\x1b[22m"
+		}
 		fmt.Printf("\033[2J\033[H\033[?2004hClaude Code\r\n────────────────────\r\n❯ %s\r\n────────────────────\r\n%s\r\n", value, footer)
 	}
 	draw("", "? for shortcuts")

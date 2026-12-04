@@ -695,6 +695,9 @@ func (t *TmuxSession) SubmitPrompt(text string) (confirmed bool, err error) {
 	seenInBox := false
 	if claude {
 		seenInBox, _ = claudeBoxHolds(pastedScreen, snippet)
+		if t.send != nil && t.sendReady(pasted) {
+			seenInBox = false
+		}
 	}
 	wasBusy := claudeBusy(pastedScreen)
 
@@ -715,7 +718,8 @@ func (t *TmuxSession) SubmitPrompt(text string) (confirmed bool, err error) {
 				// Only submission produces these: the box no longer holds the text
 				// that was in it, or the program says it is working (when it was not
 				// before).
-				if (seenInBox && boxFound && !holds) || (!wasBusy && claudeBusy(screen)) {
+				emptyInput := boxFound && (!holds || (t.send != nil && t.sendReady(content)))
+				if (seenInBox && emptyInput) || (!wasBusy && claudeBusy(screen)) {
 					return true, nil
 				}
 			} else if content != pasted {

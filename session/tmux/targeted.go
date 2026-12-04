@@ -91,11 +91,56 @@ func (t *TmuxSession) inputCommand(verb string, args ...string) error {
 	return nil
 }
 
+// tmux capture-pane -e preserves SGR intensity. Claude's suggestion is dim;
+// any ordinary text in the input box, even beside a suggestion, is a draft.
+var sgrMode = regexp.MustCompile("\x1b\\[([0-9;]*)m")
+
+func emptyClaudeInput(raw string, box claudeBox) bool {
+	lines := strings.Split(raw, "\n")
+	input := strings.Join(lines[box.upper+1:box.lower], "\n")
+	input = strings.Replace(input, "❯", "", 1)
+	dim := false
+	end := 0
+	for _, m := range sgrMode.FindAllStringSubmatchIndex(input, -1) {
+		if held := input[end:m[0]]; strings.ContainsRune(held, '\x1b') || (!dim && strings.TrimSpace(held) != "") {
+			return false
+		}
+		params := strings.Split(input[m[2]:m[3]], ";")
+		for i := 0; i < len(params); i++ {
+			switch params[i] {
+			case "", "0", "22":
+				dim = false
+			case "2":
+				dim = true
+			case "38", "48", "58":
+				// An extended color's mode and RGB/index values are not intensities.
+				if i+1 >= len(params) {
+					return false
+				}
+				switch params[i+1] {
+				case "2":
+					i += 4
+				case "5":
+					i += 2
+				default:
+					return false
+				}
+				if i >= len(params) {
+					return false
+				}
+			}
+		}
+		end = m[1]
+	}
+	tail := input[end:]
+	return !strings.ContainsRune(tail, '\x1b') && (dim || strings.TrimSpace(tail) == "")
+}
+
 func (t *TmuxSession) sendReady(content string) bool {
 	screen := stripANSI(content)
 	if t.programKind() == ProgramClaude {
 		box, ok := findClaudeBox(screen)
-		return ok && claudeReady(screen) && !claudeBusy(screen) && strings.TrimSpace(box.text()) == "❯"
+		return ok && box.hasFooter() && !box.showsDialog() && !claudeBusy(screen) && emptyClaudeInput(content, box)
 	}
 	if showsChoicePrompt(screen) {
 		return false
