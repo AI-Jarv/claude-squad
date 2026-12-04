@@ -149,7 +149,7 @@ command exits non-zero.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			log.Initialize(false)
 			defer log.Close()
-			if cmd.Flags().Changed("title") || cmd.Flags().Changed("created-at") {
+			if cmd.Flags().Changed("title") || cmd.Flags().Changed("created-at") || cmd.Flags().Changed("execution-id") {
 				return requestedLifecycle(cmd, "recover")
 			}
 
@@ -283,6 +283,7 @@ func init() {
 	rootCmd.AddCommand(versionCmd)
 	rootCmd.AddCommand(resetCmd)
 	lifecycleFlags(recoverCmd)
+	recoverCmd.Flags().String("execution-id", "", "Bind this targeted launch to a 64-character lowercase hexadecimal execution ID")
 	recoverCmd.Args = cobra.NoArgs
 	rootCmd.AddCommand(recoverCmd)
 	rootCmd.AddCommand(newHoldCmd())

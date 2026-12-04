@@ -29,8 +29,9 @@ const ProgramAntigravity = "antigravity"
 
 // TmuxSession represents a managed tmux session
 type TmuxSession struct {
-	generation string
-	send       *sendBinding
+	generation  string
+	executionID string
+	send        *sendBinding
 
 	// Initialized by NewTmuxSession
 	//
@@ -258,7 +259,8 @@ func (t *TmuxSession) start(workDir string, command string) error {
 	// afterwards would give the id of whichever session then holds the name.
 	args := []string{"new-session", "-d", "-s", t.sanitizedName, "-c", workDir, "-P", "-F", sessionIDFormat}
 	if t.generation != "" {
-		args = append(args, "-e", generationVar+"="+t.generation)
+		// Registered launches override any ambient execution tag, including on unbound recovery.
+		args = append(args, "-e", generationVar+"="+t.generation, "-e", executionVar+"="+t.executionID)
 	}
 	cmd := withUsableTerm(exec.Command("tmux", append(args, command)...))
 	// The pty factory leaves a stream that is already set, so this is read through
