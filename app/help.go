@@ -46,7 +46,7 @@ func (h helpTypeGeneral) toContent() string {
 		keyStyle.Render("↑/j, ↓/k")+descStyle.Render("  - Navigate between sessions"),
 		keyStyle.Render("J/K")+descStyle.Render("       - Reorder sessions"),
 		keyStyle.Render("↵/o")+descStyle.Render("       - Attach to the selected session"),
-		keyStyle.Render("shift-←")+descStyle.Render("   - Leave the session, back to this list (or ctrl-q)"),
+		keyStyle.Render("shift-←")+descStyle.Render("   - Leave the session, back to this list (or `` or ctrl-q)"),
 		keyStyle.Render("esc esc")+descStyle.Render("   - Leave the dashboard; sessions keep running (or q)"),
 		"",
 		headerStyle.Render("Handoff:"),
@@ -88,7 +88,7 @@ func (h helpTypeInstanceAttach) toContent() string {
 	content := lipgloss.JoinVertical(lipgloss.Left,
 		titleStyle.Render("Attaching to Instance"),
 		"",
-		descStyle.Render("To go back to the list, press ")+keyStyle.Render("shift-←")+descStyle.Render(" (or ctrl-q)"),
+		descStyle.Render("To go back to the list, press ")+keyStyle.Render("shift-←")+descStyle.Render(" (or `` or ctrl-q)"),
 	)
 	return content
 }

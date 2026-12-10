@@ -886,10 +886,16 @@ func (t *TmuxSession) Attach() (chan struct{}, error) {
 		var replies replyScanner
 		var strs stringFilter
 		buf := make([]byte, 1024)
+		gate := newKeyGate(backtickWindow, func(b []byte) {
+			if p := t.ptmx; p != nil {
+				_, _ = p.Write(b)
+			}
+		})
 		for {
 			nr, err := os.Stdin.Read(buf)
 			if err != nil {
 				if err == io.EOF {
+					gate.Stop()
 					break
 				}
 				continue
@@ -933,15 +939,12 @@ func (t *TmuxSession) Attach() (chan struct{}, error) {
 				continue
 			}
 
-			// Ctrl-q or Shift-Left leaves the agent for the list
-			if IsDetachKey(in) {
-				// Detach from the session
+			// Ctrl-q, Shift-Left or two backticks leave the agent for the list; the gate forwards everything else
+			if gate.Feed(in) {
+				gate.Stop()
 				t.Detach()
 				return
 			}
-
-			// Forward other input to tmux
-			_, _ = t.ptmx.Write(in)
 		}
 	}()
 
