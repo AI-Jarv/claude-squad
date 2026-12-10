@@ -64,6 +64,8 @@ const (
 	stateHelp
 	// stateConfirm is the state when a confirmation modal is displayed.
 	stateConfirm
+	// stateProject is the state when "n" or "N" asks which project the new agent belongs to.
+	stateProject
 )
 
 type home struct {
@@ -130,6 +132,13 @@ type home struct {
 	textOverlay *overlay.TextOverlay
 	// confirmationOverlay displays confirmation modals
 	confirmationOverlay *overlay.ConfirmationOverlay
+	// projectPicker asks which project a new agent belongs to (the pool's project list).
+	projectPicker *overlay.ProjectPicker
+	// pickProjects are the rows the picker shows; pickPrompt is true when "N" opened it.
+	pickProjects []project
+	pickPrompt   bool
+	// newRepo is the repository the instance being created goes in, and whose branches "N" offers.
+	newRepo string
 }
 
 func newHome(ctx context.Context, program string, autoYes bool) *home {
@@ -424,7 +433,7 @@ func (m *home) handleMenuHighlighting(msg tea.KeyMsg) (cmd tea.Cmd, returnEarly 
 		m.keySent = false
 		return nil, false
 	}
-	if m.state == statePrompt || m.state == stateHelp || m.state == stateConfirm {
+	if m.state == statePrompt || m.state == stateHelp || m.state == stateConfirm || m.state == stateProject {
 		return nil, false
 	}
 	// If it's in the global keymap, we should try to highlight it.
@@ -459,6 +468,10 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 
 	if m.state == stateHelp {
 		return m.handleHelpState(msg)
+	}
+
+	if m.state == stateProject {
+		return m.handleProjectState(msg)
 	}
 
 	if m.state == stateNew {
@@ -690,53 +703,26 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 	switch name {
 	case keys.KeyHelp:
 		return m.showHelpScreen(helpTypeGeneral{}, nil)
-	case keys.KeyPrompt:
+	case keys.KeyPrompt, keys.KeyNew:
 		if err := m.checkInstanceLimit(); err != nil {
 			return m, m.handleError(err)
 		}
-
-		// Start a background fetch so branches are up to date by the time the picker opens
-		fetchCmd := func() tea.Msg {
-			currentDir, _ := os.Getwd()
-			git.FetchBranches(currentDir)
-			return nil
+		prompt := name == keys.KeyPrompt
+		// With the pool's project list, ask which project first (Curtis, 2026-12-10: "n" asks which
+		// project, then opens in that project folder and in that repo). Without it, as before.
+		if projects := loadProjects(projectsFile()); len(projects) > 0 {
+			names := make([]string, len(projects))
+			for i, p := range projects {
+				names[i] = p.name
+			}
+			m.pickProjects = projects
+			m.pickPrompt = prompt
+			m.projectPicker = overlay.NewProjectPicker(names)
+			m.projectPicker.SetWidth(50)
+			m.state = stateProject
+			return m, nil
 		}
-
-		instance, err := session.NewInstance(session.InstanceOptions{
-			Title:   "",
-			Path:    ".",
-			Program: m.program,
-		})
-		if err != nil {
-			return m, m.handleError(err)
-		}
-
-		m.newInstanceFinalizer = m.list.AddInstance(instance)
-		m.list.SetSelectedInstance(m.list.NumInstances() - 1)
-		m.state = stateNew
-		m.menu.SetState(ui.StateNewInstance)
-		m.promptAfterName = true
-
-		return m, fetchCmd
-	case keys.KeyNew:
-		if err := m.checkInstanceLimit(); err != nil {
-			return m, m.handleError(err)
-		}
-		instance, err := session.NewInstance(session.InstanceOptions{
-			Title:   "",
-			Path:    ".",
-			Program: m.program,
-		})
-		if err != nil {
-			return m, m.handleError(err)
-		}
-
-		m.newInstanceFinalizer = m.list.AddInstance(instance)
-		m.list.SetSelectedInstance(m.list.NumInstances() - 1)
-		m.state = stateNew
-		m.menu.SetState(ui.StateNewInstance)
-
-		return m, nil
+		return m.startNewInstance(".", prompt)
 	case keys.KeyUp:
 		m.list.Up()
 		return m, m.instanceChanged()
@@ -1028,8 +1014,7 @@ func (m *home) scheduleBranchSearch(filter string, version uint64) tea.Cmd {
 // runBranchSearch returns a tea.Cmd that performs the git search in the background.
 func (m *home) runBranchSearch(filter string, version uint64) tea.Cmd {
 	return func() tea.Msg {
-		currentDir, _ := os.Getwd()
-		branches, err := git.SearchBranches(currentDir, filter)
+		branches, err := git.SearchBranches(m.branchDir(), filter)
 		if err != nil {
 			log.WarningLog.Printf("branch search failed: %v", err)
 			return nil
@@ -1256,7 +1241,73 @@ func (m *home) View() string {
 			log.ErrorLog.Printf("confirmation overlay is nil")
 		}
 		return overlay.PlaceOverlay(0, 0, m.confirmationOverlay.Render(), mainView, true, true)
+	} else if m.state == stateProject && m.projectPicker != nil {
+		return overlay.PlaceOverlay(0, 0, m.projectPicker.Render(), mainView, true, true)
 	}
 
 	return mainView
+}
+
+// startNewInstance begins naming a new instance created in repo, as "n" does. With prompt ("N") it also
+// asks for a prompt after the name, and fetches repo's branches in the background for the branch picker.
+func (m *home) startNewInstance(repo string, prompt bool) (tea.Model, tea.Cmd) {
+	m.newRepo = repo
+	var fetchCmd tea.Cmd
+	if prompt {
+		dir := m.branchDir()
+		fetchCmd = func() tea.Msg {
+			git.FetchBranches(dir)
+			return nil
+		}
+	}
+	instance, err := session.NewInstance(session.InstanceOptions{
+		Title:   "",
+		Path:    repo,
+		Program: m.program,
+	})
+	if err != nil {
+		return m, m.handleError(err)
+	}
+
+	m.newInstanceFinalizer = m.list.AddInstance(instance)
+	m.list.SetSelectedInstance(m.list.NumInstances() - 1)
+	m.state = stateNew
+	m.menu.SetState(ui.StateNewInstance)
+	if prompt {
+		m.promptAfterName = true
+	}
+	return m, fetchCmd
+}
+
+// branchDir is the repository whose branches "N" offers: the chosen project's, or the one the dashboard
+// was started in.
+func (m *home) branchDir() string {
+	if m.newRepo != "" && m.newRepo != "." {
+		return m.newRepo
+	}
+	dir, _ := os.Getwd()
+	return dir
+}
+
+// handleProjectState runs the project picker opened by "n" or "N".
+func (m *home) handleProjectState(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.projectPicker == nil || len(m.pickProjects) == 0 {
+		m.projectPicker, m.pickProjects, m.state = nil, nil, stateDefault
+		return m, nil
+	}
+	chosen, cancelled := m.projectPicker.HandleKeyPress(msg)
+	if cancelled {
+		m.projectPicker, m.pickProjects, m.state = nil, nil, stateDefault
+		return m, nil
+	}
+	if !chosen {
+		return m, nil
+	}
+	p := m.pickProjects[m.projectPicker.Selected()]
+	prompt := m.pickPrompt
+	m.projectPicker, m.pickProjects, m.state = nil, nil, stateDefault
+	if err := m.checkInstanceLimit(); err != nil {
+		return m, m.handleError(err)
+	}
+	return m.startNewInstance(p.repo, prompt)
 }
