@@ -82,6 +82,8 @@ type home struct {
 	// attached is the instance the user is attached to, if any. Another process may
 	// remove or change it meanwhile; the list is not changed under the attach.
 	attached *session.Instance
+	// lastEsc is when Escape was last pressed on the list: a second press within escQuitWindow quits.
+	lastEsc time.Time
 
 	// storage is the interface for saving/loading data to/from the app's state
 	storage *session.Storage
@@ -397,6 +399,9 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// escQuitWindow is how close together two Escapes must be to leave the dashboard.
+const escQuitWindow = 600 * time.Millisecond
+
 func (m *home) handleQuit() (tea.Model, tea.Cmd) {
 	if err := m.storage.SyncInstances(m.list.GetInstances()); err != nil {
 		// Show the error once. If the save can never succeed (a state file that
@@ -658,6 +663,18 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 			return m, m.instanceChanged()
 		}
 	}
+
+	// Escape twice leaves the dashboard, as q does; the agents keep running (Curtis, 2026-12-10).
+	if msg.Type == tea.KeyEsc {
+		now := time.Now()
+		if !m.lastEsc.IsZero() && now.Sub(m.lastEsc) <= escQuitWindow {
+			m.lastEsc = time.Time{}
+			return m.handleQuit()
+		}
+		m.lastEsc = now
+		return m, nil
+	}
+	m.lastEsc = time.Time{}
 
 	// Handle quit commands first
 	if msg.String() == "ctrl+c" || msg.String() == "q" {
