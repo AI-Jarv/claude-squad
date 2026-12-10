@@ -511,10 +511,26 @@ func (t *TmuxSession) Attach() (chan struct{}, error) {
 	// The 2nd one returns when you press escape to Detach. It doesn't need to be
 	// in the waitgroup because is the goroutine doing the Detaching; it waits for
 	// all the other ones.
+	ctx, ptmx := t.ctx, t.ptmx
 	go func() {
 		defer t.wg.Done()
-		_, _ = io.Copy(os.Stdout, t.ptmx)
-		// When io.Copy returns, it means the connection was closed
+		// Not io.Copy: a read already waiting on the pty does not end when Detach closes it (the pty is in
+		// blocking mode once its size has been set), only when the agent prints. Detach makes tmux redraw,
+		// and this loop stops at the first read after the detach, without printing it.
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := ptmx.Read(buf)
+			if ctx.Err() != nil {
+				return
+			}
+			if n > 0 {
+				_, _ = os.Stdout.Write(buf[:n])
+			}
+			if err != nil {
+				break
+			}
+		}
+		// When the copy ends, it means the connection was closed
 		// This could be due to normal detach or Ctrl-D
 		// Check if the context is done to determine if it was a normal detach
 		select {
@@ -630,6 +646,24 @@ func (t *TmuxSession) Detach() {
 		t.wg = nil
 	}()
 
+	// Order matters. The goroutines Attach started (the output copy and the window
+	// size monitor) must be gone before Restore replaces t.ptmx: until then the monitor
+	// resizes whatever t.ptmx is, and the copy would report the closed pty as a session
+	// that ended without detaching. So: tell them it is a normal detach, close the
+	// pty so the copy returns, wait for all of them, and only then restore.
+	// This runs on the stdin goroutine, which is not in the wait group, so waiting
+	// here cannot deadlock.
+	t.cancel()
+
+	// Make the tmux client print, so that the output copy's waiting read returns now. Without this it
+	// returned only when the agent printed or tmux redrew its status line, up to 15 seconds for an idle
+	// agent (Curtis, 2026-12-10). The size is put back when the list takes the terminal again.
+	if ws, err := pty.GetsizeFull(t.ptmx); err == nil && ws.Rows > 2 {
+		nudge := *ws
+		nudge.Rows--
+		_ = pty.Setsize(t.ptmx, &nudge)
+	}
+
 	// Close the attached pty session.
 	err := t.ptmx.Close()
 	if err != nil {
@@ -639,18 +673,15 @@ func (t *TmuxSession) Detach() {
 		log.ErrorLog.Println(msg)
 		panic(msg)
 	}
-	// Attach goroutines should die on EOF due to the ptmx closing. Call
-	// t.Restore to set a new t.ptmx.
+	// Wait for the Attach goroutines to finish (the copy returns at its first read after the
+	// close and the cancel), then t.Restore sets a new t.ptmx.
+	t.wg.Wait()
 	if err = t.Restore(); err != nil {
 		// This is a fatal error. Our invariant that a started TmuxSession always has a valid ptmx is violated.
 		msg := fmt.Sprintf("error closing attach pty session: %v", err)
 		log.ErrorLog.Println(msg)
 		panic(msg)
 	}
-
-	// Cancel goroutines created by Attach.
-	t.cancel()
-	t.wg.Wait()
 }
 
 // Release closes this process's connection to the session (the pty running
