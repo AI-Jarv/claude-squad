@@ -14,6 +14,12 @@ import (
 
 const readyIcon = "● "
 const pausedIcon = "⏸ "
+const waitingIcon = "◆ "
+
+// waitingStyle marks an agent that needs a person: its own colour, so it is not mistaken
+// for a finished (green) one.
+var waitingStyle = lipgloss.NewStyle().
+	Foreground(lipgloss.AdaptiveColor{Light: "#d98a00", Dark: "#f5a623"})
 
 var readyStyle = lipgloss.NewStyle().
 	Foreground(lipgloss.AdaptiveColor{Light: "#51bd73", Dark: "#51bd73"})
@@ -105,14 +111,19 @@ func (l *List) NumInstances() int {
 type InstanceRenderer struct {
 	spinner *spinner.Model
 	width   int
+	// branchPrefix is cut off the front of the branch name that is shown.
+	branchPrefix string
+}
+
+// SetBranchPrefix sets the prefix cut off the front of branch names in the list. It
+// changes only what is drawn, not the branch.
+func (l *List) SetBranchPrefix(prefix string) {
+	l.renderer.branchPrefix = prefix
 }
 
 func (r *InstanceRenderer) setWidth(width int) {
 	r.width = AdjustPreviewWidth(width)
 }
-
-// ɹ and ɻ are other options.
-const branchIcon = "Ꮧ"
 
 func (r *InstanceRenderer) Render(i *session.Instance, idx int, selected bool, hasMultipleRepos bool) string {
 	prefix := fmt.Sprintf(" %d. ", idx)
@@ -133,6 +144,8 @@ func (r *InstanceRenderer) Render(i *session.Instance, idx int, selected bool, h
 		join = fmt.Sprintf("%s ", r.spinner.View())
 	case session.Ready:
 		join = readyStyle.Render(readyIcon)
+	case session.Waiting:
+		join = waitingStyle.Render(waitingIcon)
 	case session.Paused:
 		join = pausedStyle.Render(pausedIcon)
 	default:
@@ -173,8 +186,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, idx int, selected bool, h
 
 	remainingWidth := r.width
 	remainingWidth -= runewidth.StringWidth(prefix)
-	remainingWidth -= runewidth.StringWidth(branchIcon)
-	remainingWidth -= 2 // for the literal " " and "-" in the branchLine format string
+	remainingWidth -= 1 // for the literal " " in the branchLine format string
 
 	diffWidth := runewidth.StringWidth(addedDiff) + runewidth.StringWidth(removedDiff)
 	if diffWidth > 0 {
@@ -184,7 +196,11 @@ func (r *InstanceRenderer) Render(i *session.Instance, idx int, selected bool, h
 	// Use fixed width for diff stats to avoid layout issues
 	remainingWidth -= diffWidth
 
+	// The configured branch prefix is the same on every branch: it is not shown.
 	branch := i.Branch
+	if r.branchPrefix != "" {
+		branch = strings.TrimPrefix(branch, r.branchPrefix)
+	}
 	if i.Started() && hasMultipleRepos {
 		repoName, err := i.RepoName()
 		if err != nil {
@@ -213,7 +229,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, idx int, selected bool, h
 		spaces = strings.Repeat(" ", remainingWidth)
 	}
 
-	branchLine := fmt.Sprintf("%s %s-%s%s%s", strings.Repeat(" ", len(prefix)), branchIcon, branch, spaces, diff)
+	branchLine := fmt.Sprintf("%s %s%s%s", strings.Repeat(" ", len(prefix)), branch, spaces, diff)
 
 	// join title and subtitle
 	text := lipgloss.JoinVertical(
