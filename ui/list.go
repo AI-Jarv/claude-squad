@@ -60,6 +60,11 @@ type List struct {
 	renderer      *InstanceRenderer
 	autoyes       bool
 
+	// filter narrows the list to the agents whose title or branch contains it (see
+	// list_filter.go); searching is true while the search box is open.
+	filter    string
+	searching bool
+
 	// map of repo name to number of instances using it. Used to display the repo name only if there are
 	// multiple repos in play.
 	repos map[string]int
@@ -250,12 +255,18 @@ func (l *List) String() string {
 	}
 
 	b.WriteString("\n")
+	// The row under the title: the search box or the filter that is on.
+	b.WriteString(l.statusLine(titleWidth))
 	b.WriteString("\n")
 
-	// Render the list.
-	for i, item := range l.items {
-		b.WriteString(l.renderer.Render(item, i+1, i == l.selectedIdx, len(l.repos) > 1))
-		if i != len(l.items)-1 {
+	// Render the list: the agents that pass the filter, numbered as in the whole list.
+	vis := l.visible()
+	if l.filter != "" && len(vis) == 0 {
+		b.WriteString(listDescStyle.Render(fmt.Sprintf("No agents match %q", l.filter)))
+	}
+	for n, i := range vis {
+		b.WriteString(l.renderer.Render(l.items[i], i+1, i == l.selectedIdx, len(l.repos) > 1))
+		if n != len(vis)-1 {
 			b.WriteString("\n\n")
 		}
 	}
@@ -267,19 +278,27 @@ func (l *List) Down() {
 	if len(l.items) == 0 {
 		return
 	}
-	if l.selectedIdx < len(l.items)-1 {
-		l.selectedIdx++
-	} else {
-		l.selectedIdx = 0
-	}
+	l.selectedIdx = l.step(1)
 }
 
-// Kill selects the next item in the list.
+// Kill kills the selected instance and removes it from the list. It does nothing when
+// no agent is selected, which includes a filter that leaves none.
 func (l *List) Kill() {
+	if l.GetSelectedInstance() == nil {
+		return
+	}
+	l.kill()
+}
+
+// kill removes the row at selectedIdx, whether or not the filter draws it.
+func (l *List) kill() {
 	if len(l.items) == 0 {
 		return
 	}
 	targetInstance := l.items[l.selectedIdx]
+
+	// Whatever is selected afterwards is an agent that is drawn.
+	defer l.fixSelection()
 
 	// Kill the tmux session
 	if err := targetInstance.Kill(); err != nil {
@@ -311,7 +330,7 @@ func (l *List) KillInstance(target *session.Instance) {
 	for i, item := range l.items {
 		if item == target {
 			l.selectedIdx = i
-			l.Kill()
+			l.kill()
 			if selected != target {
 				l.SelectInstance(selected)
 			}
@@ -321,7 +340,10 @@ func (l *List) KillInstance(target *session.Instance) {
 }
 
 func (l *List) Attach() (chan struct{}, error) {
-	targetInstance := l.items[l.selectedIdx]
+	targetInstance := l.GetSelectedInstance()
+	if targetInstance == nil {
+		return nil, fmt.Errorf("no agent is selected")
+	}
 	return targetInstance.Attach()
 }
 
@@ -330,11 +352,7 @@ func (l *List) Up() {
 	if len(l.items) == 0 {
 		return
 	}
-	if l.selectedIdx > 0 {
-		l.selectedIdx--
-	} else {
-		l.selectedIdx = len(l.items) - 1
-	}
+	l.selectedIdx = l.step(-1)
 }
 
 func (l *List) addRepo(repo string) {
@@ -374,16 +392,26 @@ func (l *List) AddInstance(instance *session.Instance) (finalize func()) {
 
 // GetSelectedInstance returns the currently selected instance
 func (l *List) GetSelectedInstance() *session.Instance {
-	if len(l.items) == 0 {
+	if l.selectedIdx < 0 || l.selectedIdx >= len(l.items) {
+		return nil
+	}
+	// A filter that hides the selected row leaves nothing selected: an action must never
+	// reach an agent that is not drawn.
+	if !l.matches(l.items[l.selectedIdx]) {
 		return nil
 	}
 	return l.items[l.selectedIdx]
 }
 
-// SetSelectedInstance sets the selected index. Noop if the index is out of bounds.
+// SetSelectedInstance sets the selected index. Noop if the index is out of bounds. An
+// agent the filter hides is selected by clearing the filter, so that the selection is
+// always drawn.
 func (l *List) SetSelectedInstance(idx int) {
-	if idx >= len(l.items) {
+	if idx < 0 || idx >= len(l.items) {
 		return
+	}
+	if !l.matches(l.items[idx]) {
+		l.ClearFilter()
 	}
 	l.selectedIdx = idx
 }
@@ -400,21 +428,26 @@ func (l *List) SelectInstance(target *session.Instance) {
 
 // MoveUp swaps the selected instance with the one above it.
 func (l *List) MoveUp() bool {
-	if l.selectedIdx <= 0 || len(l.items) < 2 {
-		return false
-	}
-	l.items[l.selectedIdx], l.items[l.selectedIdx-1] = l.items[l.selectedIdx-1], l.items[l.selectedIdx]
-	l.selectedIdx--
-	return true
+	return l.move(-1)
 }
 
 // MoveDown swaps the selected instance with the one below it.
 func (l *List) MoveDown() bool {
-	if l.selectedIdx >= len(l.items)-1 || len(l.items) < 2 {
+	return l.move(1)
+}
+
+// move swaps the selected instance with the nearest one that is drawn on that side of
+// it: with a filter on, the one it is seen next to.
+func (l *List) move(dir int) bool {
+	if l.GetSelectedInstance() == nil || len(l.items) < 2 {
 		return false
 	}
-	l.items[l.selectedIdx], l.items[l.selectedIdx+1] = l.items[l.selectedIdx+1], l.items[l.selectedIdx]
-	l.selectedIdx++
+	j := l.neighbour(dir)
+	if j < 0 {
+		return false
+	}
+	l.items[l.selectedIdx], l.items[j] = l.items[j], l.items[l.selectedIdx]
+	l.selectedIdx = j
 	return true
 }
 

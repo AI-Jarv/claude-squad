@@ -47,6 +47,8 @@ const (
 	stateHelp
 	// stateConfirm is the state when a confirmation modal is displayed.
 	stateConfirm
+	// stateSearch is the state when the list's search box is open.
+	stateSearch
 )
 
 type home struct {
@@ -218,8 +220,9 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.startingInstance = nil
 
 		if msg.err != nil {
-			// Start failed — remove the instance from the list and show the error.
-			m.list.Kill()
+			// Start failed — remove the instance from the list and show the error. By
+			// instance: a filter may have moved the selection to another agent since.
+			m.list.KillInstance(inst)
 			return m, tea.Batch(tea.WindowSize(), m.instanceChanged(), m.handleError(msg.err))
 		}
 
@@ -387,7 +390,7 @@ func (m *home) handleMenuHighlighting(msg tea.KeyMsg) (cmd tea.Cmd, returnEarly 
 		m.keySent = false
 		return nil, false
 	}
-	if m.state == statePrompt || m.state == stateHelp || m.state == stateConfirm {
+	if m.state == statePrompt || m.state == stateHelp || m.state == stateConfirm || m.state == stateSearch {
 		return nil, false
 	}
 	// If it's in the global keymap, we should try to highlight it.
@@ -422,6 +425,10 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 
 	if m.state == stateHelp {
 		return m.handleHelpState(msg)
+	}
+
+	if m.state == stateSearch {
+		return m.handleSearchState(msg)
 	}
 
 	if m.state == stateNew {
@@ -626,6 +633,11 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 			m.tabbedWindow.ResetTerminalToNormalMode()
 			return m, m.instanceChanged()
 		}
+		// A filter that is on is cleared by Esc, so the whole list is back.
+		if m.list.Filter() != "" {
+			m.list.ClearFilter()
+			return m, m.instanceChanged()
+		}
 	}
 
 	// Handle quit commands first
@@ -641,11 +653,19 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 	switch name {
 	case keys.KeyHelp:
 		return m.showHelpScreen(helpTypeGeneral{}, nil)
+	case keys.KeySearch:
+		// A fresh search: the box starts empty and the whole list shows while typing.
+		m.list.SetFilter("")
+		m.list.OpenSearch()
+		m.state = stateSearch
+		return m, m.instanceChanged()
 	case keys.KeyPrompt:
 		if m.list.NumInstances() >= GlobalInstanceLimit {
 			return m, m.handleError(
 				fmt.Errorf("you can't create more than %d instances", GlobalInstanceLimit))
 		}
+		// A new agent has no name yet, so it would be hidden by a filter.
+		m.list.ClearFilter()
 
 		// Start a background fetch so branches are up to date by the time the picker opens
 		fetchCmd := func() tea.Msg {
@@ -675,6 +695,7 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 			return m, m.handleError(
 				fmt.Errorf("you can't create more than %d instances", GlobalInstanceLimit))
 		}
+		m.list.ClearFilter()
 		instance, err := session.NewInstance(session.InstanceOptions{
 			Title:   "",
 			Path:    ".",
