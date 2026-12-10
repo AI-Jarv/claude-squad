@@ -20,9 +20,26 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/mattn/go-runewidth"
+	"golang.org/x/term"
 )
 
-const GlobalInstanceLimit = 10
+// withLimitHint adds the way out to a refusal at the limit that came from the stored
+// list (another process took the last slot while this one was starting an instance).
+func (m *home) withLimitHint(err error) error {
+	if errors.Is(err, session.ErrInstanceLimit) {
+		return fmt.Errorf("%w (the instance_limit setting in config.json)", err)
+	}
+	return err
+}
+
+// checkInstanceLimit returns an error naming the setting when the list is full.
+func (m *home) checkInstanceLimit() error {
+	limit := m.appConfig.GetInstanceLimit()
+	if m.list.NumInstances() >= limit {
+		return fmt.Errorf("you can't create more than %d instances (the instance_limit setting in config.json)", limit)
+	}
+	return nil
+}
 
 // Run is the main entrypoint into the application.
 func Run(ctx context.Context, program string, autoYes bool) error {
@@ -47,6 +64,10 @@ const (
 	stateHelp
 	// stateConfirm is the state when a confirmation modal is displayed.
 	stateConfirm
+	// stateProject is the state when "n" or "N" asks which project the new agent belongs to.
+	stateProject
+	// stateSearch is the state when the list's search box is open.
+	stateSearch
 )
 
 type home struct {
@@ -58,6 +79,15 @@ type home struct {
 	autoYes bool
 	// quitSaveFailed is set when the save on quit has failed once.
 	quitSaveFailed bool
+	// lastWindowSize is the last size bubbletea reported. An attach resizes every
+	// session to the real terminal and bubbletea reports no change when it ends, so the
+	// sizes are put back from this, at once, when an attach returns.
+	lastWindowSize tea.WindowSizeMsg
+	// attached is the instance the user is attached to, if any. Another process may
+	// remove or change it meanwhile; the list is not changed under the attach.
+	attached *session.Instance
+	// lastEsc is when Escape was last pressed on the list: a second press within escQuitWindow quits.
+	lastEsc time.Time
 
 	// storage is the interface for saving/loading data to/from the app's state
 	storage *session.Storage
@@ -104,6 +134,13 @@ type home struct {
 	textOverlay *overlay.TextOverlay
 	// confirmationOverlay displays confirmation modals
 	confirmationOverlay *overlay.ConfirmationOverlay
+	// projectPicker asks which project a new agent belongs to (the pool's project list).
+	projectPicker *overlay.ProjectPicker
+	// pickProjects are the rows the picker shows; pickPrompt is true when "N" opened it.
+	pickProjects []project
+	pickPrompt   bool
+	// newRepo is the repository the instance being created goes in, and whose branches "N" offers.
+	newRepo string
 }
 
 func newHome(ctx context.Context, program string, autoYes bool) *home {
@@ -134,6 +171,9 @@ func newHome(ctx context.Context, program string, autoYes bool) *home {
 		appState:     appState,
 	}
 	h.list = ui.NewList(&h.spinner, autoYes)
+	if appConfig != nil {
+		h.list.SetBranchPrefix(appConfig.BranchPrefix)
+	}
 
 	// Load saved instances
 	instances, err := storage.LoadInstances()
@@ -157,6 +197,7 @@ func newHome(ctx context.Context, program string, autoYes bool) *home {
 // updateHandleWindowSizeEvent sets the sizes of the components.
 // The components will try to render inside their bounds.
 func (m *home) updateHandleWindowSizeEvent(msg tea.WindowSizeMsg) {
+	m.lastWindowSize = msg
 	// List takes 30% of width, preview takes 70%
 	listWidth := int(float32(msg.Width) * 0.3)
 	tabsWidth := msg.Width - listWidth
@@ -193,6 +234,7 @@ func (m *home) Init() tea.Cmd {
 			return previewTickMsg{}
 		},
 		tickUpdateMetadataCmd(m.snapshotActiveInstances(), m.list.GetSelectedInstance()),
+		storeTickCmd(),
 	)
 }
 
@@ -209,6 +251,11 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return previewTickMsg{}
 			},
 		)
+	case storeTickMsg:
+		if m.reloadStored() {
+			return m, tea.Batch(tea.WindowSize(), m.instanceChanged(), storeTickCmd())
+		}
+		return m, storeTickCmd()
 	case keyupMsg:
 		m.menu.ClearKeydown()
 		return m, nil
@@ -218,9 +265,10 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.startingInstance = nil
 
 		if msg.err != nil {
-			// Start failed — remove the instance from the list and show the error.
-			m.list.Kill()
-			return m, tea.Batch(tea.WindowSize(), m.instanceChanged(), m.handleError(msg.err))
+			// Start failed — remove the instance from the list and show the error. By
+			// instance: a filter may have moved the selection to another agent since.
+			m.list.KillInstance(inst)
+			return m, tea.Batch(tea.WindowSize(), m.instanceChanged(), m.handleError(m.withLimitHint(msg.err)))
 		}
 
 		// Save after successful start.
@@ -244,13 +292,7 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if r.instance.Status == session.Paused {
 				continue
 			}
-			if r.updated {
-				r.instance.SetStatus(session.Running)
-			} else if r.hasPrompt {
-				r.instance.TapEnter()
-			} else {
-				r.instance.SetStatus(session.Ready)
-			}
+			applyPoll(r)
 			if r.diffStats != nil && r.diffStats.Error != nil {
 				if !strings.Contains(r.diffStats.Error.Error(), "base commit SHA not set") {
 					log.WarningLog.Printf("could not update diff stats: %v", r.diffStats.Error)
@@ -310,7 +352,7 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		if msg.err != nil {
 			m.list.KillInstance(msg.instance)
-			return m, tea.Batch(m.handleError(msg.err), m.instanceChanged())
+			return m, tea.Batch(m.handleError(m.withLimitHint(msg.err)), m.instanceChanged())
 		}
 
 		// Save after successful start
@@ -366,6 +408,9 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// escQuitWindow is how close together two Escapes must be to leave the dashboard.
+const escQuitWindow = 600 * time.Millisecond
+
 func (m *home) handleQuit() (tea.Model, tea.Cmd) {
 	if err := m.storage.SyncInstances(m.list.GetInstances()); err != nil {
 		// Show the error once. If the save can never succeed (a state file that
@@ -387,7 +432,8 @@ func (m *home) handleMenuHighlighting(msg tea.KeyMsg) (cmd tea.Cmd, returnEarly 
 		m.keySent = false
 		return nil, false
 	}
-	if m.state == statePrompt || m.state == stateHelp || m.state == stateConfirm {
+	if m.state == statePrompt || m.state == stateHelp || m.state == stateConfirm ||
+		m.state == stateProject || m.state == stateSearch {
 		return nil, false
 	}
 	// If it's in the global keymap, we should try to highlight it.
@@ -422,6 +468,14 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 
 	if m.state == stateHelp {
 		return m.handleHelpState(msg)
+	}
+
+	if m.state == stateProject {
+		return m.handleProjectState(msg)
+	}
+
+	if m.state == stateSearch {
+		return m.handleSearchState(msg)
 	}
 
 	if m.state == stateNew {
@@ -469,7 +523,7 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 			// The shared routine reserves the title in the stored list first, so it
 			// refuses a name, tmux session or branch that is taken, and the limit.
 			startCmd := func() tea.Msg {
-				err := session.StartNewInstance(m.storage, instance, GlobalInstanceLimit)
+				err := session.StartNewInstance(m.storage, instance, m.appConfig.GetInstanceLimit())
 				return instanceStartedMsg{
 					instance:        instance,
 					err:             err,
@@ -555,7 +609,7 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 					m.menu.SetState(ui.StateDefault)
 
 					startCmd := func() tea.Msg {
-						err := session.StartNewInstance(m.storage, selected, GlobalInstanceLimit)
+						err := session.StartNewInstance(m.storage, selected, m.appConfig.GetInstanceLimit())
 						return instanceStartedMsg{
 							instance:        selected,
 							err:             err,
@@ -611,8 +665,8 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 	// Check if Escape key was pressed and we're not in the diff tab (meaning we're in preview tab)
 	// Always check for escape key first to ensure it doesn't get intercepted elsewhere
 	if msg.Type == tea.KeyEsc {
-		// If in preview tab and in scroll mode, exit scroll mode
-		if m.tabbedWindow.IsInPreviewTab() && m.tabbedWindow.IsPreviewInScrollMode() {
+		// If the preview is in scroll mode, exit it, whatever tab is showing
+		if m.tabbedWindow.IsPreviewInScrollMode() {
 			// Use the selected instance from the list
 			selected := m.list.GetSelectedInstance()
 			err := m.tabbedWindow.ResetPreviewToNormalMode(selected)
@@ -626,7 +680,24 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 			m.tabbedWindow.ResetTerminalToNormalMode()
 			return m, m.instanceChanged()
 		}
+		// A filter that is on is cleared by Esc, so the whole list is back.
+		if m.list.Filter() != "" {
+			m.list.ClearFilter()
+			return m, m.instanceChanged()
+		}
 	}
+
+	// Escape twice leaves the dashboard, as q does; the agents keep running (Curtis, 2026-12-10).
+	if msg.Type == tea.KeyEsc {
+		now := time.Now()
+		if !m.lastEsc.IsZero() && now.Sub(m.lastEsc) <= escQuitWindow {
+			m.lastEsc = time.Time{}
+			return m.handleQuit()
+		}
+		m.lastEsc = now
+		return m, nil
+	}
+	m.lastEsc = time.Time{}
 
 	// Handle quit commands first
 	if msg.String() == "ctrl+c" || msg.String() == "q" {
@@ -641,55 +712,32 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 	switch name {
 	case keys.KeyHelp:
 		return m.showHelpScreen(helpTypeGeneral{}, nil)
-	case keys.KeyPrompt:
-		if m.list.NumInstances() >= GlobalInstanceLimit {
-			return m, m.handleError(
-				fmt.Errorf("you can't create more than %d instances", GlobalInstanceLimit))
-		}
-
-		// Start a background fetch so branches are up to date by the time the picker opens
-		fetchCmd := func() tea.Msg {
-			currentDir, _ := os.Getwd()
-			git.FetchBranches(currentDir)
-			return nil
-		}
-
-		instance, err := session.NewInstance(session.InstanceOptions{
-			Title:   "",
-			Path:    ".",
-			Program: m.program,
-		})
-		if err != nil {
+	case keys.KeySearch:
+		// A fresh search: the box starts empty and the whole list shows while typing.
+		m.list.SetFilter("")
+		m.list.OpenSearch()
+		m.state = stateSearch
+		return m, m.instanceChanged()
+	case keys.KeyPrompt, keys.KeyNew:
+		if err := m.checkInstanceLimit(); err != nil {
 			return m, m.handleError(err)
 		}
-
-		m.newInstanceFinalizer = m.list.AddInstance(instance)
-		m.list.SetSelectedInstance(m.list.NumInstances() - 1)
-		m.state = stateNew
-		m.menu.SetState(ui.StateNewInstance)
-		m.promptAfterName = true
-
-		return m, fetchCmd
-	case keys.KeyNew:
-		if m.list.NumInstances() >= GlobalInstanceLimit {
-			return m, m.handleError(
-				fmt.Errorf("you can't create more than %d instances", GlobalInstanceLimit))
+		prompt := name == keys.KeyPrompt
+		// With the pool's project list, ask which project first (Curtis, 2026-12-10: "n" asks which
+		// project, then opens in that project folder and in that repo). Without it, as before.
+		if projects := loadProjects(projectsFile()); len(projects) > 0 {
+			names := make([]string, len(projects))
+			for i, p := range projects {
+				names[i] = p.name
+			}
+			m.pickProjects = projects
+			m.pickPrompt = prompt
+			m.projectPicker = overlay.NewProjectPicker(names)
+			m.projectPicker.SetWidth(50)
+			m.state = stateProject
+			return m, nil
 		}
-		instance, err := session.NewInstance(session.InstanceOptions{
-			Title:   "",
-			Path:    ".",
-			Program: m.program,
-		})
-		if err != nil {
-			return m, m.handleError(err)
-		}
-
-		m.newInstanceFinalizer = m.list.AddInstance(instance)
-		m.list.SetSelectedInstance(m.list.NumInstances() - 1)
-		m.state = stateNew
-		m.menu.SetState(ui.StateNewInstance)
-
-		return m, nil
+		return m.startNewInstance(".", prompt)
 	case keys.KeyUp:
 		m.list.Up()
 		return m, m.instanceChanged()
@@ -849,31 +897,52 @@ func (m *home) handleKeyPress(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 		// Terminal tab: attach to terminal session
 		if m.tabbedWindow.IsInTerminalTab() {
 			m.showHelpScreen(helpTypeInstanceAttach{}, func() {
+				m.attached = selected
 				ch, err := m.tabbedWindow.AttachTerminal()
 				if err != nil {
+					m.attached = nil
 					m.handleError(err)
 					return
 				}
 				<-ch
-				m.state = stateDefault
+				m.afterAttach()
+				m.instanceChanged()
 			})
 			return m, nil
 		}
 		// Show help screen before attaching
 		m.showHelpScreen(helpTypeInstanceAttach{}, func() {
+			m.attached = selected
 			ch, err := m.list.Attach()
 			if err != nil {
+				m.attached = nil
 				m.handleError(err)
 				return
 			}
 			<-ch
-			m.state = stateDefault
+			m.afterAttach()
 			m.instanceChanged()
 		})
 		return m, nil
 	default:
 		return m, nil
 	}
+}
+
+// afterAttach runs when an attach has returned: the attach sized the sessions to the
+// real terminal, so put them back to the sizes of the panes, and show the instance live.
+func (m *home) afterAttach() {
+	m.state = stateDefault
+	m.attached = nil
+	// The terminal may have been resized during the attach: ask it, and use the last
+	// reported size only when it cannot be asked (as under test).
+	if w, h, err := term.GetSize(int(os.Stdout.Fd())); err == nil && w > 0 && h > 0 {
+		m.lastWindowSize = tea.WindowSizeMsg{Width: w, Height: h}
+	}
+	if m.lastWindowSize.Width > 0 && m.lastWindowSize.Height > 0 {
+		m.updateHandleWindowSizeEvent(m.lastWindowSize)
+	}
+	m.tabbedWindow.ExitPreviewScroll()
 }
 
 // instanceChanged updates the preview pane, menu, and diff pane based on the selected instance. It returns an error
@@ -960,8 +1029,7 @@ func (m *home) scheduleBranchSearch(filter string, version uint64) tea.Cmd {
 // runBranchSearch returns a tea.Cmd that performs the git search in the background.
 func (m *home) runBranchSearch(filter string, version uint64) tea.Cmd {
 	return func() tea.Msg {
-		currentDir, _ := os.Getwd()
-		branches, err := git.SearchBranches(currentDir, filter)
+		branches, err := git.SearchBranches(m.branchDir(), filter)
 		if err != nil {
 			log.WarningLog.Printf("branch search failed: %v", err)
 			return nil
@@ -976,7 +1044,24 @@ type instanceMetaResult struct {
 	instance  *session.Instance
 	updated   bool
 	hasPrompt bool
+	waiting   bool
 	diffStats *git.DiffStats
+}
+
+// applyPoll sets an instance's observed status from one poll of its pane. A prompt that
+// auto-yes answers (hasPrompt) behaves as it always has; an agent waiting for a person
+// anywhere else shows as Waiting, and nothing is sent to it.
+func applyPoll(r instanceMetaResult) {
+	switch {
+	case r.waiting && !r.hasPrompt:
+		r.instance.SetStatus(session.Waiting)
+	case r.updated:
+		r.instance.SetStatus(session.Running)
+	case r.hasPrompt:
+		r.instance.TapEnter()
+	default:
+		r.instance.SetStatus(session.Ready)
+	}
 }
 
 // metadataUpdateDoneMsg is sent when the background metadata update completes.
@@ -1037,7 +1122,7 @@ func tickUpdateMetadataCmd(active []*session.Instance, selected *session.Instanc
 				defer wg.Done()
 				r := &results[i]
 				r.instance = instance
-				r.updated, r.hasPrompt = instance.HasUpdated()
+				r.updated, r.hasPrompt, r.waiting = instance.Poll()
 				if instance == selected {
 					r.diffStats = instance.ComputeDiff()
 				} else {
@@ -1188,7 +1273,75 @@ func (m *home) View() string {
 			log.ErrorLog.Printf("confirmation overlay is nil")
 		}
 		return overlay.PlaceOverlay(0, 0, m.confirmationOverlay.Render(), mainView, true, true)
+	} else if m.state == stateProject && m.projectPicker != nil {
+		return overlay.PlaceOverlay(0, 0, m.projectPicker.Render(), mainView, true, true)
 	}
 
 	return mainView
+}
+
+// startNewInstance begins naming a new instance created in repo, as "n" does. With prompt ("N") it also
+// asks for a prompt after the name, and fetches repo's branches in the background for the branch picker.
+func (m *home) startNewInstance(repo string, prompt bool) (tea.Model, tea.Cmd) {
+	m.newRepo = repo
+	// A new agent has no name yet, so a filter would hide it.
+	m.list.ClearFilter()
+	var fetchCmd tea.Cmd
+	if prompt {
+		dir := m.branchDir()
+		fetchCmd = func() tea.Msg {
+			git.FetchBranches(dir)
+			return nil
+		}
+	}
+	instance, err := session.NewInstance(session.InstanceOptions{
+		Title:   "",
+		Path:    repo,
+		Program: m.program,
+	})
+	if err != nil {
+		return m, m.handleError(err)
+	}
+
+	m.newInstanceFinalizer = m.list.AddInstance(instance)
+	m.list.SetSelectedInstance(m.list.NumInstances() - 1)
+	m.state = stateNew
+	m.menu.SetState(ui.StateNewInstance)
+	if prompt {
+		m.promptAfterName = true
+	}
+	return m, fetchCmd
+}
+
+// branchDir is the repository whose branches "N" offers: the chosen project's, or the one the dashboard
+// was started in.
+func (m *home) branchDir() string {
+	if m.newRepo != "" && m.newRepo != "." {
+		return m.newRepo
+	}
+	dir, _ := os.Getwd()
+	return dir
+}
+
+// handleProjectState runs the project picker opened by "n" or "N".
+func (m *home) handleProjectState(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.projectPicker == nil || len(m.pickProjects) == 0 {
+		m.projectPicker, m.pickProjects, m.state = nil, nil, stateDefault
+		return m, nil
+	}
+	chosen, cancelled := m.projectPicker.HandleKeyPress(msg)
+	if cancelled {
+		m.projectPicker, m.pickProjects, m.state = nil, nil, stateDefault
+		return m, nil
+	}
+	if !chosen {
+		return m, nil
+	}
+	p := m.pickProjects[m.projectPicker.Selected()]
+	prompt := m.pickPrompt
+	m.projectPicker, m.pickProjects, m.state = nil, nil, stateDefault
+	if err := m.checkInstanceLimit(); err != nil {
+		return m, m.handleError(err)
+	}
+	return m.startNewInstance(p.repo, prompt)
 }

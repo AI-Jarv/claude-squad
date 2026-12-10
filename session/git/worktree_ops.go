@@ -113,13 +113,19 @@ func canonicalPath(path string) string {
 // post-checkout hook exits non-zero. The path was free, or cleared, a moment before,
 // so what is there now is this Setup's: it is removed, or named in the error.
 func (g *GitWorktree) addFailed(addErr error) error {
-	registered, _ := g.isRegistered()
-	if _, statErr := os.Lstat(g.worktreePath); !registered && os.IsNotExist(statErr) {
+	registered, regErr := g.isRegistered()
+	if _, statErr := os.Lstat(g.worktreePath); regErr == nil && !registered && os.IsNotExist(statErr) {
 		return addErr
 	}
+	// Either something is there, or git's registry could not be read and so it is not
+	// known that nothing is: remove what can be, and say what could not be checked.
 	g.madeWorktree = true
-	if err := g.undoWorktree(); err != nil {
+	err := g.undoWorktree()
+	switch {
+	case err != nil:
 		return fmt.Errorf("%w (left behind: worktree %s: %v)", addErr, g.worktreePath, err)
+	case regErr != nil:
+		return fmt.Errorf("%w (worktree %s: unverified, git's worktree list could not be read: %v)", addErr, g.worktreePath, regErr)
 	}
 	return addErr
 }
@@ -143,8 +149,14 @@ func (g *GitWorktree) setupFromExistingBranch(isNew bool) error {
 		// Create a local tracking branch via worktree add -b
 		_, err := g.runGitCommand(g.repoPath, "worktree", "add", "-b", g.branchName, g.worktreePath, fmt.Sprintf("origin/%s", g.branchName))
 		// Even a failed add may have created the local branch.
-		if _, refErr := g.runGitCommand(g.repoPath, "show-ref", "--verify", fmt.Sprintf("refs/heads/%s", g.branchName)); refErr == nil {
+		_, refErr := g.runGitCommand(g.repoPath, "show-ref", "--verify", fmt.Sprintf("refs/heads/%s", g.branchName))
+		switch {
+		case refErr == nil:
 			g.madeLocalBranch = true
+		case !strings.Contains(refErr.Error(), "not a valid ref"):
+			// Not "the ref is absent": the check itself failed, so whether the add
+			// made the branch is not known.
+			g.localBranchUnverified = true
 		}
 		if err != nil {
 			return g.addFailed(fmt.Errorf("failed to create worktree from remote branch %s: %w", g.branchName, err))
@@ -234,6 +246,10 @@ func (g *GitWorktree) Undo() error {
 		errs = append(errs, fmt.Errorf("branch %s: kept (this start created the local branch from origin/%s, and a requested branch is never deleted)",
 			g.branchName, g.branchName))
 	}
+	if g.localBranchUnverified {
+		errs = append(errs, fmt.Errorf("branch %s: unverified (checking whether this start created the local branch failed; check it, and delete it if it is not yours)",
+			g.branchName))
+	}
 	// git refuses to delete a branch a worktree still has checked out.
 	if g.madeBranch && !g.madeWorktree {
 		if _, err := g.runGitCommand(g.repoPath, "branch", "-D", g.branchName); err != nil && !strings.Contains(err.Error(), "not found") {
@@ -254,8 +270,12 @@ func (g *GitWorktree) undoWorktree() error {
 		if _, statErr := os.Stat(g.worktreePath); os.IsNotExist(statErr) {
 			// Another writer may have removed it already. Then nothing is left but,
 			// at most, git's record of it.
-			err = g.Prune()
-		} else if registered, regErr := g.isRegistered(); regErr == nil && !registered {
+			err = g.pruneAndVerify()
+		} else if registered, regErr := g.isRegistered(); regErr != nil {
+			// Whether git has a record of the directory is not known, so it is not
+			// removed: it may be a registered worktree.
+			err = fmt.Errorf("%w (and git's worktree list could not be read, so the directory is unverified: %v)", err, regErr)
+		} else if !registered {
 			// A directory git has no record of, as a failed add can leave.
 			err = os.RemoveAll(g.worktreePath)
 		}
@@ -264,6 +284,24 @@ func (g *GitWorktree) undoWorktree() error {
 		g.madeWorktree = false
 	}
 	return err
+}
+
+// pruneAndVerify prunes git's worktree records and then checks that the worktree's
+// record is gone. A prune that succeeds can still leave one: git does not prune a
+// locked worktree. If the registry cannot be read afterwards, the path is reported as
+// unverified.
+func (g *GitWorktree) pruneAndVerify() error {
+	if err := g.Prune(); err != nil {
+		return err
+	}
+	registered, err := g.isRegistered()
+	switch {
+	case err != nil:
+		return fmt.Errorf("pruned, but git's worktree list could not be read, so the removal of %s is unverified: %w", g.worktreePath, err)
+	case registered:
+		return fmt.Errorf("pruned, but git still lists %s as a worktree (a locked worktree is not pruned: `git worktree unlock` it, then prune)", g.worktreePath)
+	}
+	return nil
 }
 
 // Cleanup removes the worktree and associated branch

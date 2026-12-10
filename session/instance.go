@@ -26,6 +26,9 @@ const (
 	Loading
 	// Paused is if the instance is paused (worktree removed but branch preserved).
 	Paused
+	// Waiting is if the instance is waiting for a person to answer a question or approve
+	// something. It is observed like Running and Ready, never stored as a decision.
+	Waiting
 )
 
 // Instance is a running instance of claude code.
@@ -494,7 +497,7 @@ func (i *Instance) Preview() (string, error) {
 	if !i.started || i.Status == Paused {
 		return "", nil
 	}
-	return i.tmuxSession.CapturePaneContent()
+	return i.tmuxSession.CapturePaneVisual()
 }
 
 func (i *Instance) HasUpdated() (updated bool, hasPrompt bool) {
@@ -502,6 +505,14 @@ func (i *Instance) HasUpdated() (updated bool, hasPrompt bool) {
 		return false, false
 	}
 	return i.tmuxSession.HasUpdated()
+}
+
+// Poll is HasUpdated plus waiting: the pane shows an agent waiting for a person.
+func (i *Instance) Poll() (updated bool, hasPrompt bool, waiting bool) {
+	if !i.started {
+		return false, false, false
+	}
+	return i.tmuxSession.Poll()
 }
 
 // CheckAndHandleTrustPrompt checks for and dismisses the trust prompt for supported programs.
@@ -813,6 +824,35 @@ func (i *Instance) WaitForCliReady(timeout time.Duration) bool {
 	return i.tmuxSession.WaitForCliReady(timeout)
 }
 
+// WaitReady is WaitForCliReady that tells a timeout from a session that has ended.
+func (i *Instance) WaitReady(timeout time.Duration) tmux.ReadyState {
+	if !i.started || i.tmuxSession == nil {
+		return tmux.SessionGone
+	}
+	return i.tmuxSession.WaitReady(timeout)
+}
+
+// SetAgentKind tells the instance which agent its program runs ("claude", "codex"),
+// for a launcher whose name does not say. It only changes how readiness is judged.
+func (i *Instance) SetAgentKind(kind string) {
+	if i.tmuxSession != nil {
+		i.tmuxSession.SetKind(kind)
+	}
+}
+
+// SubmitPrompt pastes a prompt into the agent as one piece of text, submits it once,
+// and checks that the screen changed. Unlike SendPrompt it does not report success on
+// bytes written alone; an error means the text may be in the input box.
+func (i *Instance) SubmitPrompt(prompt string) (confirmed bool, err error) {
+	if !i.started {
+		return false, fmt.Errorf("instance not started")
+	}
+	if i.tmuxSession == nil {
+		return false, fmt.Errorf("tmux session not initialized")
+	}
+	return i.tmuxSession.SubmitPrompt(prompt)
+}
+
 // SendPrompt sends a prompt to the tmux session
 func (i *Instance) SendPrompt(prompt string) error {
 	if !i.started {
@@ -842,7 +882,7 @@ func (i *Instance) PreviewFullHistory() (string, error) {
 	if !i.started || i.Status == Paused {
 		return "", nil
 	}
-	return i.tmuxSession.CapturePaneContentWithOptions("-", "-")
+	return i.tmuxSession.CapturePaneHistoryVisual()
 }
 
 // SetTmuxSession sets the tmux session for testing purposes

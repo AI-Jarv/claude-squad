@@ -88,7 +88,7 @@ func TestStartTmuxSession(t *testing.T) {
 	err := session.Start(workdir)
 	require.NoError(t, err)
 	require.Equal(t, 2, len(ptyFactory.cmds))
-	require.Equal(t, fmt.Sprintf("tmux new-session -d -s claudesquad_test-session -c %s -P -F #{session_id} claude", workdir),
+	require.Equal(t, fmt.Sprintf("tmux new-session -d -s claudesquad_test-session -c %s -P -F #{session_id} #{pid} #{start_time} claude", workdir),
 		cmd2.ToString(ptyFactory.cmds[0]))
 	require.Equal(t, "tmux attach-session -t =claudesquad_test-session",
 		cmd2.ToString(ptyFactory.cmds[1]))
@@ -127,7 +127,7 @@ func TestWaitForCliReadyKnownCliDetectsReadyPrompt(t *testing.T) {
 			return nil
 		},
 		OutputFunc: func(cmd *exec.Cmd) ([]byte, error) {
-			return []byte("Claude Code\n❯ "), nil
+			return []byte(idleScreen("Claude Code")), nil
 		},
 	}
 
@@ -169,12 +169,12 @@ func TestWaitForCliReadyRequiresSettledPrompt(t *testing.T) {
 			defer mu.Unlock()
 			captures++
 			if captures <= 5 {
-				return []byte(fmt.Sprintf("SessionStart hook %d\n❯ ", captures)), nil
+				return []byte(idleScreen(fmt.Sprintf("SessionStart hook %d", captures))), nil
 			}
 			if firstSettled.IsZero() {
 				firstSettled = time.Now()
 			}
-			return []byte("Claude Code\n❯ "), nil
+			return []byte(idleScreen("Claude Code")), nil
 		},
 	}
 
@@ -211,7 +211,7 @@ func TestWaitForCliReadyResetsStability(t *testing.T) {
 			if calls > 4 && resumedAt.IsZero() {
 				resumedAt = time.Now()
 			}
-			return []byte("Claude Code\n❯ "), nil
+			return []byte(idleScreen("Claude Code")), nil
 		},
 	}
 
@@ -252,7 +252,7 @@ func TestWaitForCliReadyNeverAcceptsChangingOutput(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			frames++
-			return []byte(fmt.Sprintf("SessionStart hook %d\n❯ ", frames)), nil
+			return []byte(idleScreen(fmt.Sprintf("SessionStart hook %d", frames))), nil
 		},
 	}
 
@@ -268,7 +268,7 @@ func TestWaitForCliReadyCannotExceedDeadline(t *testing.T) {
 			cmdExec := cmd_test.MockCmdExec{
 				RunFunc: func(cmd *exec.Cmd) error { return nil },
 				OutputFunc: func(cmd *exec.Cmd) ([]byte, error) {
-					return []byte("Claude Code\n❯ "), nil
+					return []byte(idleScreen("Claude Code")), nil
 				},
 			}
 
@@ -288,8 +288,9 @@ func TestIsCliReadyKnownPrompts(t *testing.T) {
 		content string
 		want    bool
 	}{
-		{"claude prompt glyph", "claude", "Claude Code\n❯ ", true},
-		{"claude help hint", "claude", "Claude Code\n/help", true},
+		{"claude idle input box", "claude", idleScreen("Claude Code"), true},
+		{"claude bare glyph is not the input box", "claude", "Claude Code\n❯ ", false},
+		{"claude help hint alone is not ready", "claude", "Claude Code\n/help", false},
 		{"claude startup screen", "claude", "Claude Code is starting...\nLoading plugins", false},
 		{"aider prompt", "aider", "aider v0.50.0\n>", true},
 		{"gemini prompt", "gemini", "Gemini CLI\n>", true},
@@ -387,7 +388,7 @@ func TestStartContinueTmuxSession(t *testing.T) {
 
 	require.NoError(t, session.StartContinue(workdir))
 	require.Equal(t,
-		fmt.Sprintf("tmux new-session -d -s claudesquad_test-session -c %s -P -F #{session_id} claude --continue || claude", workdir),
+		fmt.Sprintf("tmux new-session -d -s claudesquad_test-session -c %s -P -F #{session_id} #{pid} #{start_time} claude --continue || claude", workdir),
 		cmd2.ToString(ptyFactory.cmds[0]))
 }
 
@@ -403,6 +404,9 @@ func recordingExec(log *[]string, sessionExists func() bool) cmd_test.MockCmdExe
 		},
 		OutputFunc: func(cmd *exec.Cmd) ([]byte, error) {
 			*log = append(*log, cmd2.ToString(cmd))
+			if strings.Contains(cmd.String(), "display-message") {
+				return []byte("4242 1000\n"), nil // the server printed as made the session
+			}
 			return []byte("output"), nil
 		},
 	}
@@ -425,6 +429,10 @@ func TestTmuxCommandsUseExactTargets(t *testing.T) {
 	require.NoError(t, err)
 	_, err = session.CapturePaneContentWithOptions("-", "-")
 	require.NoError(t, err)
+	_, err = session.CapturePaneVisual()
+	require.NoError(t, err)
+	_, err = session.CapturePaneHistoryVisual()
+	require.NoError(t, err)
 	require.NoError(t, session.Close())
 
 	require.Equal(t, "tmux attach-session -t =claudesquad_a", cmd2.ToString(ptyFactory.cmds[1]))
@@ -433,6 +441,10 @@ func TestTmuxCommandsUseExactTargets(t *testing.T) {
 	require.Contains(t, log, "tmux set-option -t =claudesquad_a: mouse on")
 	require.Contains(t, log, "tmux capture-pane -p -e -J -t =claudesquad_a:")
 	require.Contains(t, log, "tmux capture-pane -p -e -J -S - -E - -t =claudesquad_a:")
+	// The preview captures do not join wrapped lines (-J): a joined line is wider than
+	// the pane and would be cut off by the preview.
+	require.Contains(t, log, "tmux capture-pane -p -e -t =claudesquad_a:")
+	require.Contains(t, log, "tmux capture-pane -p -e -S - -E - -t =claudesquad_a:")
 	require.Contains(t, log, "tmux kill-session -t =claudesquad_a")
 	for _, c := range log {
 		require.NotContains(t, c, "-t claudesquad_a", "a plain target is a prefix match")
@@ -510,7 +522,7 @@ func TestReleaseClosesThePtyAndKeepsTheSession(t *testing.T) {
 func TestCloseCreatedKillsByIdOnly(t *testing.T) {
 	var log []string
 	ptyFactory := NewMockPtyFactory(t)
-	ptyFactory.printed = "$7"
+	ptyFactory.printed = "$7 4242 1000"
 	polls := 0
 	session := newTmuxSession("mine", "claude", ptyFactory, recordingExec(&log, func() bool {
 		polls++
@@ -525,13 +537,58 @@ func TestCloseCreatedKillsByIdOnly(t *testing.T) {
 	}
 	log = nil
 
+	// The kill is of that id on that server: the server is checked first, by id.
 	require.NoError(t, session.CloseCreated())
-	require.Equal(t, []string{"tmux kill-session -t $7"}, log)
+	require.Equal(t, []string{
+		"tmux display-message -p -t $7 #{pid} #{start_time}",
+		"tmux kill-session -t $7",
+	}, log)
 	require.False(t, session.Created())
 
 	// Nothing more to undo.
 	log = nil
 	require.NoError(t, session.CloseCreated())
+	require.Empty(t, log)
+}
+
+// The tmux server restarts after the session was made, and the new server hands out
+// the same id to a session of someone else. Undoing the creation must not kill it.
+func TestCloseCreatedDoesNotKillAnIdOfAnotherServer(t *testing.T) {
+	var log []string
+	ptyFactory := NewMockPtyFactory(t)
+	ptyFactory.printed = "$7 4242 1000"
+	polls := 0
+	rec := recordingExec(&log, func() bool {
+		polls++
+		return polls > 1
+	})
+	rec.OutputFunc = func(cmd *exec.Cmd) ([]byte, error) {
+		log = append(log, cmd2.ToString(cmd))
+		return []byte("5151 2000\n"), nil // a different server owns $7 now
+	}
+	session := newTmuxSession("mine", "claude", ptyFactory, rec)
+	require.NoError(t, session.Start(t.TempDir()))
+	log = nil
+
+	require.NoError(t, session.CloseCreated(), "what was made died with its server: nothing is left")
+	require.Equal(t, []string{"tmux display-message -p -t $7 #{pid} #{start_time}"}, log)
+	require.False(t, session.Created())
+}
+
+// A server that printed no identity cannot be told from another: nothing is killed.
+func TestCloseCreatedWithoutAServerIdKillsNothing(t *testing.T) {
+	var log []string
+	ptyFactory := NewMockPtyFactory(t)
+	ptyFactory.printed = "$7"
+	polls := 0
+	session := newTmuxSession("mine", "claude", ptyFactory, recordingExec(&log, func() bool {
+		polls++
+		return polls > 1
+	}))
+	require.NoError(t, session.Start(t.TempDir()))
+	log = nil
+
+	require.ErrorContains(t, session.CloseCreated(), "server that made it is not known")
 	require.Empty(t, log)
 }
 

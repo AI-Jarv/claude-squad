@@ -40,6 +40,7 @@ func (t *TmuxSession) monitorWindowSize() {
 	defer doUpdate()
 
 	// Debounce resize events
+	ctx := t.ctx
 	t.wg.Add(2)
 	debouncedWinch := make(chan os.Signal, 1)
 	go func() {
@@ -56,7 +57,9 @@ func (t *TmuxSession) monitorWindowSize() {
 				resizeTimer = time.AfterFunc(50*time.Millisecond, func() {
 					select {
 					case debouncedWinch <- syscall.SIGWINCH:
-					case <-t.ctx.Done():
+					// ctx, not t.ctx: this runs on its own goroutine, possibly after
+					// Detach has cleared t.ctx.
+					case <-ctx.Done():
 					}
 				})
 			}

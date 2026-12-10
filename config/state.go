@@ -268,6 +268,43 @@ func updateState(fn func(state *State) error, replaceCorrupt bool) error {
 	return writeStateFile(statePath, state)
 }
 
+// Stamp identifies a version of the state file cheaply: its modification time and its
+// size, and where the system has one, its inode. Every writer replaces the file by
+// renaming a new one over it, so the inode changes even when a filesystem dates files
+// too coarsely to tell two writes apart. Reading the stamp costs one stat.
+type Stamp struct {
+	ModNano int64
+	Size    int64
+	Inode   uint64
+}
+
+// StateFileStamp returns the stamp of the state file. A file that does not exist has
+// the zero stamp.
+func StateFileStamp() (Stamp, error) {
+	configDir, err := GetConfigDir()
+	if err != nil {
+		return Stamp{}, fmt.Errorf("failed to get config directory: %w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(configDir); err == nil {
+		configDir = resolved
+	}
+	statePath := filepath.Join(configDir, StateFileName)
+	if resolved, err := filepath.EvalSymlinks(statePath); err == nil {
+		statePath = resolved
+	}
+	info, err := os.Stat(statePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Stamp{}, nil
+		}
+		return Stamp{}, fmt.Errorf("failed to stat state file: %w", err)
+	}
+	return Stamp{ModNano: info.ModTime().UnixNano(), Size: info.Size(), Inode: inodeOf(info)}, nil
+}
+
+// InstancesStamp is the stamp of the file the instances are stored in.
+func (s *State) InstancesStamp() (Stamp, error) { return StateFileStamp() }
+
 // SaveState replaces the whole state file with state. Prefer UpdateState: a caller
 // holding an old copy overwrites whatever was written since it read.
 func SaveState(state *State) error {

@@ -40,6 +40,10 @@ type GitWorktree struct {
 	// madeLocalBranch records that Setup made the local copy of a requested branch
 	// that was only on the remote. Undo keeps that branch, and says so.
 	madeLocalBranch bool
+	// localBranchUnverified is set when a failed `worktree add -b` left it unknown
+	// whether the local branch exists, because looking for it failed for a reason other
+	// than the branch being absent. Undo names the branch as unverified.
+	localBranchUnverified bool
 }
 
 // ErrBranchExists means a new instance's branch name is already a branch. The

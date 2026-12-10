@@ -32,6 +32,11 @@ func createInstance(storage *Storage, opts CreateOptions, newSession func(title,
 	if err != nil {
 		return nil, err
 	}
+	if instance.Title != "" {
+		if instance.Program, err = ExpandLane(instance.Program, instance.Title); err != nil {
+			return nil, err
+		}
+	}
 	instance.AutoYes = opts.AutoYes
 	instance.tmuxSession = newSession(instance.Title, instance.Program)
 	if err := StartNewInstance(storage, instance, opts.Limit); err != nil {
@@ -81,6 +86,12 @@ func StartNewInstance(storage *Storage, instance *Instance, limit int) error {
 	if instance.started {
 		return fmt.Errorf("instance %s is already started", instance.Title)
 	}
+	// The title is final here: give the agent its lane before it is reserved, saved or started.
+	program, err := ExpandLane(instance.Program, instance.Title)
+	if err != nil {
+		return err
+	}
+	instance.Program = program
 	if err := instance.planWorktree(); err != nil {
 		return err
 	}
