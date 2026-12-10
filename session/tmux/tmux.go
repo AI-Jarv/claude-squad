@@ -828,29 +828,19 @@ func (t *TmuxSession) HasUpdated() (updated bool, hasPrompt bool) {
 	return false, hasPrompt
 }
 
-// detachKeys are the keypresses that leave an attached agent and go back to the list. Ctrl-q is matched in every form
-// a terminal sends it: the plain byte, and the escape sequences iTerm and kitty send once an application inside has
-// asked for extended keys (CSI u, and xterm's modifyOtherKeys). As the plain byte alone, Ctrl-q went to the agent
-// instead. Shift-Left is matched in its xterm, kitty (with an event type) and rxvt forms. Neither key is used by
-// Claude Code: plain Left still moves its cursor.
-var detachKeys = [][]byte{
-	{17},                     // Ctrl-q
-	[]byte("\x1b[113;5u"),    // Ctrl-q, CSI u
-	[]byte("\x1b[113;5:1u"),  // Ctrl-q, CSI u with the press event
-	[]byte("\x1b[27;5;113~"), // Ctrl-q, modifyOtherKeys
-	[]byte("\x1b[1;2D"),      // Shift-Left, xterm and kitty
-	[]byte("\x1b[1;2:1D"),    // Shift-Left, kitty with the press event
-	[]byte("\x1b[d"),         // Shift-Left, rxvt
-}
+// detachSeq matches a detach keypress anywhere in one read from the terminal. Agents such as Codex and Gemini switch
+// the terminal to extended key reporting, where a press can arrive with its event type (":1") and bundled with other
+// reports in the same read, so an exact match on the whole read missed it. Matched: Shift-Left (xterm/kitty, rxvt)
+// and Ctrl-q (CSI u, modifyOtherKeys). Release (":3") and repeat (":2") events are not matched.
+var detachSeq = regexp.MustCompile(`\x1b\[(?:1;2(?::1)?D|d|113;5(?::1)?u|27;5;113~)`)
 
-// IsDetachKey reports whether one read from the terminal is exactly a detach keypress.
+// IsDetachKey reports whether one read from the terminal contains a detach keypress. The plain Ctrl-q byte counts
+// only when it is (nearly) the whole read, so that a paste containing 0x11 does not detach.
 func IsDetachKey(in []byte) bool {
-	for _, k := range detachKeys {
-		if bytes.Equal(in, k) {
-			return true
-		}
+	if len(in) <= 2 && bytes.IndexByte(in, 17) >= 0 {
+		return true
 	}
-	return false
+	return detachSeq.Match(in)
 }
 
 func (t *TmuxSession) Attach() (chan struct{}, error) {
@@ -915,6 +905,9 @@ func (t *TmuxSession) Attach() (chan struct{}, error) {
 			}
 
 			// Ctrl-q or Shift-Left leaves the agent for the list
+			if buf[0] == 0x1b && nr <= 32 {
+				log.InfoLog.Printf("attach key sequence: %q", buf[:nr]) // escape sequences only, never typed text
+			}
 			if IsDetachKey(buf[:nr]) {
 				// Detach from the session
 				t.Detach()
