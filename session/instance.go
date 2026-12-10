@@ -26,6 +26,9 @@ const (
 	Loading
 	// Paused is if the instance is paused (worktree removed but branch preserved).
 	Paused
+	// Waiting is if the instance is waiting for a person to answer a question or approve
+	// something. It is observed like Running and Ready, never stored as a decision.
+	Waiting
 )
 
 // Instance is a running instance of claude code.
@@ -502,6 +505,14 @@ func (i *Instance) HasUpdated() (updated bool, hasPrompt bool) {
 		return false, false
 	}
 	return i.tmuxSession.HasUpdated()
+}
+
+// Poll is HasUpdated plus waiting: the pane shows an agent waiting for a person.
+func (i *Instance) Poll() (updated bool, hasPrompt bool, waiting bool) {
+	if !i.started {
+		return false, false, false
+	}
+	return i.tmuxSession.Poll()
 }
 
 // CheckAndHandleTrustPrompt checks for and dismisses the trust prompt for supported programs.

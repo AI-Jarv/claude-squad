@@ -806,26 +806,41 @@ func (t *TmuxSession) SendKeys(keys string) error {
 // HasUpdated checks if the tmux pane content has changed since the last tick. It also returns true if
 // the tmux pane has a prompt for aider or claude code.
 func (t *TmuxSession) HasUpdated() (updated bool, hasPrompt bool) {
+	updated, hasPrompt, _ = t.Poll()
+	return updated, hasPrompt
+}
+
+// Poll is HasUpdated plus waiting: whether the pane shows an agent waiting for a person
+// to answer, whatever program was started. waiting never triggers auto-yes; hasPrompt
+// does, as before.
+func (t *TmuxSession) Poll() (updated bool, hasPrompt bool, waiting bool) {
 	content, err := t.CapturePaneContent()
 	if err != nil {
 		log.ErrorLog.Printf("error capturing pane content in status monitor: %v", err)
-		return false, false
+		return false, false, false
 	}
+	waiting = HasWaitingPrompt(content)
 
-	// Only set hasPrompt for claude and aider. Use these strings to check for a prompt.
-	if t.program == ProgramClaude {
-		hasPrompt = strings.Contains(content, "No, and tell Claude what to do differently")
-	} else if strings.HasPrefix(t.program, ProgramAider) {
-		hasPrompt = strings.Contains(content, "(Y)es/(N)o/(D)on't ask again")
-	} else if strings.HasPrefix(t.program, ProgramGemini) {
-		hasPrompt = strings.Contains(content, "Yes, allow once")
-	}
+	hasPrompt = t.hasAutoYesPrompt(content)
 
 	if !bytes.Equal(t.monitor.hash(content), t.monitor.prevOutputHash) {
 		t.monitor.prevOutputHash = t.monitor.hash(content)
-		return true, hasPrompt
+		return true, hasPrompt, waiting
 	}
-	return false, hasPrompt
+	return false, hasPrompt, waiting
+}
+
+// hasAutoYesPrompt reports whether the pane shows a prompt that auto-yes answers. Only
+// claude, aider and gemini started directly are recognised.
+func (t *TmuxSession) hasAutoYesPrompt(content string) bool {
+	if t.program == ProgramClaude {
+		return strings.Contains(content, "No, and tell Claude what to do differently")
+	} else if strings.HasPrefix(t.program, ProgramAider) {
+		return strings.Contains(content, "(Y)es/(N)o/(D)on't ask again")
+	} else if strings.HasPrefix(t.program, ProgramGemini) {
+		return strings.Contains(content, "Yes, allow once")
+	}
+	return false
 }
 
 // detachSeq matches a detach keypress anywhere in one read from the terminal. Agents such as Codex and Gemini switch

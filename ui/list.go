@@ -14,6 +14,12 @@ import (
 
 const readyIcon = "● "
 const pausedIcon = "⏸ "
+const waitingIcon = "◆ "
+
+// waitingStyle marks an agent that needs a person: its own colour, so it is not mistaken
+// for a finished (green) one.
+var waitingStyle = lipgloss.NewStyle().
+	Foreground(lipgloss.AdaptiveColor{Light: "#d98a00", Dark: "#f5a623"})
 
 var readyStyle = lipgloss.NewStyle().
 	Foreground(lipgloss.AdaptiveColor{Light: "#51bd73", Dark: "#51bd73"})
@@ -202,6 +208,8 @@ func (r *InstanceRenderer) Render(i *session.Instance, idx int, selected bool, h
 		join = fmt.Sprintf("%s ", r.spinner.View())
 	case session.Ready:
 		join = readyStyle.Render(readyIcon)
+	case session.Waiting:
+		join = waitingStyle.Render(waitingIcon)
 	case session.Paused:
 		join = pausedStyle.Render(pausedIcon)
 	default:
