@@ -7,6 +7,48 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// The workspace-trust dialog as Claude Code drew it on aidocker, 2026-12-10 (copied from a
+// pool babysitter note; the path is redacted there).
+const trustDialog = ` /home/istall/.[REDACTED]
+ 2
+ This directory is part of the repository at /home/istall/repos/parking-web.
+ Trusting it trusts that whole repository, including its other worktrees and
+ subdirectories.
+ This session hasn't worked here before. Is this a directory you created or one
+ you trust?
+ Claude Code'll be able to read, edit, and execute files here. Its skills,
+ commands, and agents load and can run commands, and so can the git settings of
+ its repository. Your answer holds for this session.
+ Security guide
+ ❯ No, start without it
+   Yes, add it
+ enter to confirm · esc to exit`
+
+// The project MCP dialog. Reconstructed from Claude Code's wording (no capture of it was
+// to hand), so it is the weaker of the two.
+const mcpDialog = ` New MCP server found in .mcp.json: pool-tools
+
+ MCP servers may execute code or access system resources. All tool calls require
+ approval.
+
+ ❯ 1. Use this and all future MCP servers in this project
+   2. Use this MCP server
+   3. Continue without using this MCP server
+
+ Enter to select · Esc to cancel`
+
+func TestHasWaitingPromptStartupDialogs(t *testing.T) {
+	require.True(t, HasWaitingPrompt(trustDialog), "trust dialog")
+	require.True(t, HasWaitingPrompt(mcpDialog), "MCP dialog")
+	// Colour codes and the blank rows below a dialog do not hide it.
+	require.True(t, HasWaitingPrompt("\x1b[2m"+strings.ReplaceAll(trustDialog, "❯", "\x1b[1m❯\x1b[0m")+"\n\n\n\n"))
+	// Each dialog's footer or heading alone is enough, in either case.
+	require.True(t, HasWaitingPrompt("Enter to confirm · Esc to exit"))
+	require.True(t, HasWaitingPrompt("Quick safety check: Is this a project you created or one you trust?\n❯ No, exit\n  Yes, I trust this folder"))
+	// A started agent that mentions the dialogs in its output, higher up, is not waiting.
+	require.False(t, HasWaitingPrompt(trustDialog+"\n"+strings.Repeat("working on it\n", 30)+"❯ \n"))
+}
+
 func TestHasWaitingPrompt(t *testing.T) {
 	tests := []struct {
 		name    string

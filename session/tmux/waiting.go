@@ -21,6 +21,11 @@ var waitingPrompts = []string{
 	"Do you want to create",
 	"Would you like to proceed?",
 	"Enter to select · ↑/↓ to navigate",
+	// Claude Code's dialogs when it starts in a directory: workspace trust (the question
+	// and its footer) and a project's MCP servers.
+	"you created or one you trust?",
+	"enter to confirm · esc to exit",
+	"New MCP server found in",
 	// Codex: approvals.
 	"Would you like to run the following command?",
 	"Yes, proceed (y)",
@@ -48,9 +53,11 @@ func HasWaitingPrompt(content string) bool {
 	if start < 0 {
 		start = 0
 	}
-	tail := strings.Join(lines[start:end], "\n")
+	// Case does not matter: a footer is "Enter to confirm" in one version and "enter to
+	// confirm" in another.
+	tail := strings.ToLower(strings.Join(lines[start:end], "\n"))
 	for _, p := range waitingPrompts {
-		if strings.Contains(tail, p) {
+		if strings.Contains(tail, strings.ToLower(p)) {
 			return true
 		}
 	}
