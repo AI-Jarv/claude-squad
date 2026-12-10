@@ -156,14 +156,32 @@ func (l *List) NumInstances() int {
 type InstanceRenderer struct {
 	spinner *spinner.Model
 	width   int
+	// branchPrefix is the configured branch prefix, left off the branch line
+	// for display only. Branch names themselves are unchanged.
+	branchPrefix string
+}
+
+// SetBranchPrefix sets the configured branch prefix, which the list leaves off
+// the branch line. Display only: the branches keep their real names.
+func (l *List) SetBranchPrefix(prefix string) {
+	l.renderer.branchPrefix = prefix
+}
+
+// displayBranch is the branch as the list shows it: without the configured prefix,
+// unless that would leave nothing.
+func displayBranch(branch, prefix string) string {
+	if prefix == "" {
+		return branch
+	}
+	if s := strings.TrimPrefix(branch, prefix); s != "" {
+		return s
+	}
+	return branch
 }
 
 func (r *InstanceRenderer) setWidth(width int) {
 	r.width = AdjustPreviewWidth(width)
 }
-
-// ɹ and ɻ are other options.
-const branchIcon = "Ꮧ"
 
 func (r *InstanceRenderer) Render(i *session.Instance, idx int, selected bool, hasMultipleRepos bool) string {
 	prefix := fmt.Sprintf(" %d. ", idx)
@@ -233,8 +251,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, idx int, selected bool, h
 
 	remainingWidth := r.width
 	remainingWidth -= runewidth.StringWidth(prefix)
-	remainingWidth -= runewidth.StringWidth(branchIcon)
-	remainingWidth -= 2 // for the literal " " and "-" in the branchLine format string
+	remainingWidth -= 1 // for the literal " " in the branchLine format string
 
 	diffWidth := runewidth.StringWidth(addedDiff) + runewidth.StringWidth(removedDiff)
 	if diffWidth > 0 {
@@ -244,7 +261,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, idx int, selected bool, h
 	// Use fixed width for diff stats to avoid layout issues
 	remainingWidth -= diffWidth
 
-	branch := i.Branch
+	branch := displayBranch(i.Branch, r.branchPrefix)
 	if i.Started() && hasMultipleRepos {
 		repoName, err := i.RepoName()
 		if err != nil {
@@ -261,8 +278,8 @@ func (r *InstanceRenderer) Render(i *session.Instance, idx int, selected bool, h
 		if remainingWidth < 3 {
 			branch = ""
 		} else {
-			// We know the remainingWidth is at least 4 and branch is longer than that, so this is safe.
-			branch = runewidth.Truncate(branch, remainingWidth-3, "...")
+			// Truncate counts the ellipsis in the width it is given.
+			branch = runewidth.Truncate(branch, remainingWidth, "...")
 		}
 	}
 	remainingWidth -= runewidth.StringWidth(branch)
@@ -273,7 +290,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, idx int, selected bool, h
 		spaces = strings.Repeat(" ", remainingWidth)
 	}
 
-	branchLine := fmt.Sprintf("%s %s-%s%s%s", strings.Repeat(" ", len(prefix)), branchIcon, branch, spaces, diff)
+	branchLine := fmt.Sprintf("%s %s%s%s", strings.Repeat(" ", len(prefix)), branch, spaces, diff)
 
 	// join title and subtitle
 	text := lipgloss.JoinVertical(

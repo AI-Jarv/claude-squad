@@ -160,6 +160,7 @@ func newHome(ctx context.Context, program string, autoYes bool) *home {
 		appState:     appState,
 	}
 	h.list = ui.NewList(&h.spinner, autoYes)
+	h.list.SetBranchPrefix(appConfig.BranchPrefix)
 
 	// Load saved instances
 	instances, err := storage.LoadInstances()

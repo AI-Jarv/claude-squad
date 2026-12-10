@@ -42,6 +42,10 @@ func shownRange(out string, n int) (first, last, count int) {
 
 func TestListAgentsTakeTwoRowsWithNoGap(t *testing.T) {
 	l := sizedList(3, 30)
+	l.SetBranchPrefix("istall/")
+	for i, inst := range l.items {
+		inst.Branch = fmt.Sprintf("istall/br-%02d", i+1)
+	}
 	lines := strings.Split(l.String(), "\n")
 	var at []int
 	for i, line := range lines {
@@ -54,7 +58,10 @@ func TestListAgentsTakeTwoRowsWithNoGap(t *testing.T) {
 	require.Len(t, at, 3)
 	require.Equal(t, 2, at[1]-at[0], "the next agent starts two rows on: title, branch")
 	require.Equal(t, 2, at[2]-at[1])
-	require.Contains(t, lines[at[0]+1], branchIcon, "the second row is the branch")
+	require.Contains(t, lines[at[0]+1], "br-01", "the second row is the branch")
+	require.NotContains(t, lines[at[0]+1], "istall/", "the branch prefix is left off")
+	require.NotContains(t, lines[at[0]+1], "\u13a0", "no branch icon")
+	require.NotContains(t, lines[at[0]+1], "\u13d7", "no branch icon")
 }
 
 func TestListThatFitsShowsAllAndNoMoreLines(t *testing.T) {
