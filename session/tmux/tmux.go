@@ -828,6 +828,31 @@ func (t *TmuxSession) HasUpdated() (updated bool, hasPrompt bool) {
 	return false, hasPrompt
 }
 
+// detachKeys are the keypresses that leave an attached agent and go back to the list. Ctrl-q is matched in every form
+// a terminal sends it: the plain byte, and the escape sequences iTerm and kitty send once an application inside has
+// asked for extended keys (CSI u, and xterm's modifyOtherKeys). As the plain byte alone, Ctrl-q went to the agent
+// instead. Shift-Left is matched in its xterm, kitty (with an event type) and rxvt forms. Neither key is used by
+// Claude Code: plain Left still moves its cursor.
+var detachKeys = [][]byte{
+	{17},                     // Ctrl-q
+	[]byte("\x1b[113;5u"),    // Ctrl-q, CSI u
+	[]byte("\x1b[113;5:1u"),  // Ctrl-q, CSI u with the press event
+	[]byte("\x1b[27;5;113~"), // Ctrl-q, modifyOtherKeys
+	[]byte("\x1b[1;2D"),      // Shift-Left, xterm and kitty
+	[]byte("\x1b[1;2:1D"),    // Shift-Left, kitty with the press event
+	[]byte("\x1b[d"),         // Shift-Left, rxvt
+}
+
+// IsDetachKey reports whether one read from the terminal is exactly a detach keypress.
+func IsDetachKey(in []byte) bool {
+	for _, k := range detachKeys {
+		if bytes.Equal(in, k) {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *TmuxSession) Attach() (chan struct{}, error) {
 	t.attachCh = make(chan struct{})
 
@@ -889,8 +914,8 @@ func (t *TmuxSession) Attach() (chan struct{}, error) {
 				continue
 			}
 
-			// Check for Ctrl+q (ASCII 17)
-			if nr == 1 && buf[0] == 17 {
+			// Ctrl-q or Shift-Left leaves the agent for the list
+			if IsDetachKey(buf[:nr]) {
 				// Detach from the session
 				t.Detach()
 				return
