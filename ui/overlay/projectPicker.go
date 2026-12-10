@@ -56,9 +56,9 @@ func (p *ProjectPicker) HandleKeyPress(msg tea.KeyMsg) (chosen bool, cancelled b
 
 var (
 	projPickStyle = lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("62")).
-		Padding(1, 2)
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(lipgloss.Color("62")).
+			Padding(1, 2)
 	projPickTitleStyle    = lipgloss.NewStyle().Bold(true)
 	projPickSelectedStyle = lipgloss.NewStyle().Background(lipgloss.Color("62")).Foreground(lipgloss.Color("0"))
 	projPickDimStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
