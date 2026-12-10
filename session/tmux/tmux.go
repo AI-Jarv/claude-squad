@@ -880,6 +880,8 @@ func (t *TmuxSession) Attach() (chan struct{}, error) {
 		}()
 
 		// Read input from stdin and check for Ctrl+q
+		attachedAt := time.Now()
+		var replies replyScanner
 		buf := make([]byte, 32)
 		for {
 			nr, err := os.Stdin.Read(buf)
@@ -900,22 +902,39 @@ func (t *TmuxSession) Attach() (chan struct{}, error) {
 			select {
 			case <-timeoutCh:
 			default:
-				log.InfoLog.Printf("nuked first stdin: %s", buf[:nr])
+				log.InfoLog.Printf("nuked first stdin: %q", buf[:nr])
+				replies.feed(buf[:nr])
+				continue
+			}
+
+			in := buf[:nr]
+			if replies.mid() { // the drop above cut a terminal reply: drop the rest of it too
+				n := replies.finish(in)
+				log.InfoLog.Printf("dropped rest of a cut terminal reply: %q", in[:n])
+				in = in[n:]
+			}
+			if time.Since(attachedAt) < time.Second {
+				if s := stripReplies(in); len(s) != len(in) {
+					log.InfoLog.Printf("dropped terminal replies: %q", in)
+					in = s
+				}
+			}
+			if seqs := escSeqs(in); len(seqs) > 0 {
+				log.InfoLog.Printf("attach key sequences: %q", seqs) // escape sequences only, never typed text
+			}
+			if len(in) == 0 {
 				continue
 			}
 
 			// Ctrl-q or Shift-Left leaves the agent for the list
-			if buf[0] == 0x1b && nr <= 32 {
-				log.InfoLog.Printf("attach key sequence: %q", buf[:nr]) // escape sequences only, never typed text
-			}
-			if IsDetachKey(buf[:nr]) {
+			if IsDetachKey(in) {
 				// Detach from the session
 				t.Detach()
 				return
 			}
 
 			// Forward other input to tmux
-			_, _ = t.ptmx.Write(buf[:nr])
+			_, _ = t.ptmx.Write(in)
 		}
 	}()
 
