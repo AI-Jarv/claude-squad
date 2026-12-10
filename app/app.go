@@ -134,6 +134,9 @@ func newHome(ctx context.Context, program string, autoYes bool) *home {
 		appState:     appState,
 	}
 	h.list = ui.NewList(&h.spinner, autoYes)
+	if appConfig != nil {
+		h.list.SetBranchPrefix(appConfig.BranchPrefix)
+	}
 
 	// Load saved instances
 	instances, err := storage.LoadInstances()
@@ -244,13 +247,7 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if r.instance.Status == session.Paused {
 				continue
 			}
-			if r.updated {
-				r.instance.SetStatus(session.Running)
-			} else if r.hasPrompt {
-				r.instance.TapEnter()
-			} else {
-				r.instance.SetStatus(session.Ready)
-			}
+			applyPoll(r)
 			if r.diffStats != nil && r.diffStats.Error != nil {
 				if !strings.Contains(r.diffStats.Error.Error(), "base commit SHA not set") {
 					log.WarningLog.Printf("could not update diff stats: %v", r.diffStats.Error)
@@ -976,7 +973,24 @@ type instanceMetaResult struct {
 	instance  *session.Instance
 	updated   bool
 	hasPrompt bool
+	waiting   bool
 	diffStats *git.DiffStats
+}
+
+// applyPoll sets an instance's observed status from one poll of its pane. A prompt that
+// auto-yes answers (hasPrompt) behaves as it always has; an agent waiting for a person
+// anywhere else shows as Waiting, and nothing is sent to it.
+func applyPoll(r instanceMetaResult) {
+	switch {
+	case r.waiting && !r.hasPrompt:
+		r.instance.SetStatus(session.Waiting)
+	case r.updated:
+		r.instance.SetStatus(session.Running)
+	case r.hasPrompt:
+		r.instance.TapEnter()
+	default:
+		r.instance.SetStatus(session.Ready)
+	}
 }
 
 // metadataUpdateDoneMsg is sent when the background metadata update completes.
@@ -1037,7 +1051,7 @@ func tickUpdateMetadataCmd(active []*session.Instance, selected *session.Instanc
 				defer wg.Done()
 				r := &results[i]
 				r.instance = instance
-				r.updated, r.hasPrompt = instance.HasUpdated()
+				r.updated, r.hasPrompt, r.waiting = instance.Poll()
 				if instance == selected {
 					r.diffStats = instance.ComputeDiff()
 				} else {
