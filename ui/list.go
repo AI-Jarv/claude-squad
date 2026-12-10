@@ -76,10 +76,16 @@ type List struct {
 	items         []*session.Instance
 	selectedIdx   int
 	height, width int
-	// offset is the index of the first agent drawn, when they do not all fit.
+	// offset is the place of the first agent drawn among the agents that pass the filter
+	// (all of them, with none), when they do not all fit.
 	offset   int
 	renderer *InstanceRenderer
 	autoyes  bool
+
+	// filter narrows the list to the agents whose title or branch contains it (see
+	// list_filter.go); searching is true while the search box is open.
+	filter    string
+	searching bool
 
 	// map of repo name to number of instances using it. Used to display the repo name only if there are
 	// multiple repos in play.
@@ -107,8 +113,10 @@ func (l *List) SetSize(width, height int) {
 // An overflowing list keeps two rows for the "more" lines above and below.
 func (l *List) capacity() (n int, overflow bool) {
 	rows := l.height - listHeaderRows
-	if l.height <= 0 || len(l.items) == 0 || len(l.items)*rowsPerItem <= rows {
-		return len(l.items), false
+	// Only the agents that pass the filter are drawn, so only they take rows.
+	shown := l.VisibleCount()
+	if l.height <= 0 || shown == 0 || shown*rowsPerItem <= rows {
+		return shown, false
 	}
 	n = (rows - 2) / rowsPerItem
 	if n < 1 {
@@ -124,13 +132,23 @@ func (l *List) ensureVisible() {
 		l.offset = 0
 		return
 	}
-	if l.selectedIdx < l.offset {
-		l.offset = l.selectedIdx
+	// The offset and the selection are places among the agents that pass the filter,
+	// which are all of them when there is none.
+	vis := l.visible()
+	pos := 0
+	for p, i := range vis {
+		if i == l.selectedIdx {
+			pos = p
+			break
+		}
 	}
-	if l.selectedIdx >= l.offset+n {
-		l.offset = l.selectedIdx - n + 1
+	if pos < l.offset {
+		l.offset = pos
 	}
-	if maxOffset := len(l.items) - n; l.offset > maxOffset {
+	if pos >= l.offset+n {
+		l.offset = pos - n + 1
+	}
+	if maxOffset := len(vis) - n; l.offset > maxOffset {
 		l.offset = maxOffset
 	}
 	if l.offset < 0 {
@@ -335,26 +353,34 @@ func (l *List) String() string {
 	}
 
 	b.WriteString("\n")
+	// The row under the title: the search box or the filter that is on.
+	b.WriteString(l.statusLine(titleWidth))
 	b.WriteString("\n")
 
-	// Render the list: the agents that fit, around the selected one, and a dim line for
-	// each side that has agents out of view.
+	// Render the list: the agents that pass the filter (numbered as in the whole list)
+	// that fit, around the selected one, and a dim line for each side that has agents out
+	// of view. l.offset counts agents that pass the filter.
 	l.ensureVisible()
+	vis := l.visible()
 	n, overflow := l.capacity()
 	end := l.offset + n
+	if l.filter != "" && len(vis) == 0 {
+		b.WriteString(listDescStyle.Render(fmt.Sprintf("No agents match %q", l.filter)))
+	}
 	if overflow {
 		b.WriteString(l.moreLine("↑", l.offset))
 		b.WriteString("\n")
 	}
-	for i := l.offset; i < end && i < len(l.items); i++ {
+	for p := l.offset; p < end && p < len(vis); p++ {
+		i := vis[p]
 		b.WriteString(l.renderer.Render(l.items[i], i+1, i == l.selectedIdx, len(l.repos) > 1))
-		if i != end-1 && i != len(l.items)-1 {
+		if p != end-1 && p != len(vis)-1 {
 			b.WriteString("\n")
 		}
 	}
 	if overflow {
 		b.WriteString("\n")
-		b.WriteString(l.moreLine("↓", len(l.items)-end))
+		b.WriteString(l.moreLine("↓", len(vis)-end))
 	}
 	return lipgloss.Place(l.width, l.height, lipgloss.Left, lipgloss.Top, b.String())
 }
@@ -373,19 +399,27 @@ func (l *List) Down() {
 	if len(l.items) == 0 {
 		return
 	}
-	if l.selectedIdx < len(l.items)-1 {
-		l.selectedIdx++
-	} else {
-		l.selectedIdx = 0
-	}
+	l.selectedIdx = l.step(1)
 }
 
-// Kill selects the next item in the list.
+// Kill kills the selected instance and removes it from the list. It does nothing when
+// no agent is selected, which includes a filter that leaves none.
 func (l *List) Kill() {
+	if l.GetSelectedInstance() == nil {
+		return
+	}
+	l.kill()
+}
+
+// kill removes the row at selectedIdx, whether or not the filter draws it.
+func (l *List) kill() {
 	if len(l.items) == 0 {
 		return
 	}
 	targetInstance := l.items[l.selectedIdx]
+
+	// Whatever is selected afterwards is an agent that is drawn.
+	defer l.fixSelection()
 
 	// Kill the tmux session
 	if err := targetInstance.Kill(); err != nil {
@@ -417,7 +451,7 @@ func (l *List) KillInstance(target *session.Instance) {
 	for i, item := range l.items {
 		if item == target {
 			l.selectedIdx = i
-			l.Kill()
+			l.kill()
 			if selected != target {
 				l.SelectInstance(selected)
 			}
@@ -449,6 +483,7 @@ func (l *List) RemoveInstance(target *session.Instance) bool {
 		if l.selectedIdx < 0 {
 			l.selectedIdx = 0
 		}
+		l.fixSelection() // a drawn agent, if a filter is on
 		l.ensureVisible()
 		return true
 	}
@@ -469,13 +504,17 @@ func (l *List) ReplaceInstance(old, replacement *session.Instance) bool {
 		if repoName, err := replacement.RepoName(); err == nil {
 			l.addRepo(repoName)
 		}
+		l.fixSelection() // the replacement may not pass a filter that is on
 		return true
 	}
 	return false
 }
 
 func (l *List) Attach() (chan struct{}, error) {
-	targetInstance := l.items[l.selectedIdx]
+	targetInstance := l.GetSelectedInstance()
+	if targetInstance == nil {
+		return nil, fmt.Errorf("no agent is selected")
+	}
 	return targetInstance.Attach()
 }
 
@@ -484,11 +523,7 @@ func (l *List) Up() {
 	if len(l.items) == 0 {
 		return
 	}
-	if l.selectedIdx > 0 {
-		l.selectedIdx--
-	} else {
-		l.selectedIdx = len(l.items) - 1
-	}
+	l.selectedIdx = l.step(-1)
 }
 
 func (l *List) addRepo(repo string) {
@@ -528,16 +563,26 @@ func (l *List) AddInstance(instance *session.Instance) (finalize func()) {
 
 // GetSelectedInstance returns the currently selected instance
 func (l *List) GetSelectedInstance() *session.Instance {
-	if len(l.items) == 0 {
+	if l.selectedIdx < 0 || l.selectedIdx >= len(l.items) {
+		return nil
+	}
+	// A filter that hides the selected row leaves nothing selected: an action must never
+	// reach an agent that is not drawn.
+	if !l.matches(l.items[l.selectedIdx]) {
 		return nil
 	}
 	return l.items[l.selectedIdx]
 }
 
-// SetSelectedInstance sets the selected index. Noop if the index is out of bounds.
+// SetSelectedInstance sets the selected index. Noop if the index is out of bounds. An
+// agent the filter hides is selected by clearing the filter, so that the selection is
+// always drawn.
 func (l *List) SetSelectedInstance(idx int) {
-	if idx >= len(l.items) {
+	if idx < 0 || idx >= len(l.items) {
 		return
+	}
+	if !l.matches(l.items[idx]) {
+		l.ClearFilter()
 	}
 	l.selectedIdx = idx
 }
@@ -554,21 +599,26 @@ func (l *List) SelectInstance(target *session.Instance) {
 
 // MoveUp swaps the selected instance with the one above it.
 func (l *List) MoveUp() bool {
-	if l.selectedIdx <= 0 || len(l.items) < 2 {
-		return false
-	}
-	l.items[l.selectedIdx], l.items[l.selectedIdx-1] = l.items[l.selectedIdx-1], l.items[l.selectedIdx]
-	l.selectedIdx--
-	return true
+	return l.move(-1)
 }
 
 // MoveDown swaps the selected instance with the one below it.
 func (l *List) MoveDown() bool {
-	if l.selectedIdx >= len(l.items)-1 || len(l.items) < 2 {
+	return l.move(1)
+}
+
+// move swaps the selected instance with the nearest one that is drawn on that side of
+// it: with a filter on, the one it is seen next to.
+func (l *List) move(dir int) bool {
+	if l.GetSelectedInstance() == nil || len(l.items) < 2 {
 		return false
 	}
-	l.items[l.selectedIdx], l.items[l.selectedIdx+1] = l.items[l.selectedIdx+1], l.items[l.selectedIdx]
-	l.selectedIdx++
+	j := l.neighbour(dir)
+	if j < 0 {
+		return false
+	}
+	l.items[l.selectedIdx], l.items[j] = l.items[j], l.items[l.selectedIdx]
+	l.selectedIdx = j
 	return true
 }
 

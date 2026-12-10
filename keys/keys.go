@@ -32,6 +32,8 @@ const (
 	// Reorder keybindings
 	KeyMoveUp
 	KeyMoveDown
+
+	KeySearch // Key for narrowing the list to the agents matching a text
 )
 
 // GlobalKeyStringsMap is a global, immutable map string to keybinding.
@@ -55,6 +57,7 @@ var GlobalKeyStringsMap = map[string]KeyName{
 	"r":          KeyResume,
 	"p":          KeySubmit,
 	"?":          KeyHelp,
+	"/":          KeySearch,
 }
 
 // GlobalkeyBindings is a global, immutable map of KeyName tot keybinding.
@@ -90,6 +93,10 @@ var GlobalkeyBindings = map[KeyName]key.Binding{
 	KeyHelp: key.NewBinding(
 		key.WithKeys("?"),
 		key.WithHelp("?", "help"),
+	),
+	KeySearch: key.NewBinding(
+		key.WithKeys("/"),
+		key.WithHelp("/", "search"),
 	),
 	KeyQuit: key.NewBinding(
 		key.WithKeys("q"),
