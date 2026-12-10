@@ -832,7 +832,9 @@ func (t *TmuxSession) HasUpdated() (updated bool, hasPrompt bool) {
 // the terminal to extended key reporting, where a press can arrive with its event type (":1") and bundled with other
 // reports in the same read, so an exact match on the whole read missed it. Matched: Shift-Left (xterm/kitty, rxvt)
 // and Ctrl-q (CSI u, modifyOtherKeys). Release (":3") and repeat (":2") events are not matched.
-var detachSeq = regexp.MustCompile(`\x1b\[(?:1;2(?::1)?D|d|113;5(?::1)?u|27;5;113~)`)
+// Shift-Left also comes as SS3 (ESC O 2 D, ESC O 1;2 D) once an agent sets application cursor keys, as Codex and
+// Gemini do (seen 2026-12-10).
+var detachSeq = regexp.MustCompile(`\x1b\[(?:1;2(?::1)?D|d|113;5(?::1)?u|27;5;113~)|\x1bO(?:1;)?2D`)
 
 // IsDetachKey reports whether one read from the terminal contains a detach keypress. The plain Ctrl-q byte counts
 // only when it is (nearly) the whole read, so that a paste containing 0x11 does not detach.
@@ -882,7 +884,8 @@ func (t *TmuxSession) Attach() (chan struct{}, error) {
 		// Read input from stdin and check for Ctrl+q
 		attachedAt := time.Now()
 		var replies replyScanner
-		buf := make([]byte, 32)
+		var strs stringFilter
+		buf := make([]byte, 1024)
 		for {
 			nr, err := os.Stdin.Read(buf)
 			if err != nil {
@@ -913,9 +916,13 @@ func (t *TmuxSession) Attach() (chan struct{}, error) {
 				log.InfoLog.Printf("dropped rest of a cut terminal reply: %q", in[:n])
 				in = in[n:]
 			}
-			if time.Since(attachedAt) < time.Second {
-				if s := stripReplies(in); len(s) != len(in) {
-					log.InfoLog.Printf("dropped terminal replies: %q", in)
+			if early := time.Since(attachedAt) < replyWindow; early || strs.active() {
+				s := strs.filter(in, early)
+				if early {
+					s = stripDA(s)
+				}
+				if len(s) != len(in) {
+					log.InfoLog.Printf("dropped terminal replies from %d bytes, %d left", len(in), len(s))
 					in = s
 				}
 			}
