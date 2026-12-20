@@ -73,6 +73,9 @@ const (
 type home struct {
 	ctx context.Context
 
+	// diffSched decides which agents get a git diff on each metadata tick.
+	diffSched diffScheduler
+
 	// -- Storage and Configuration --
 
 	program string
@@ -233,7 +236,7 @@ func (m *home) Init() tea.Cmd {
 			time.Sleep(100 * time.Millisecond)
 			return previewTickMsg{}
 		},
-		tickUpdateMetadataCmd(m.snapshotActiveInstances(), m.list.GetSelectedInstance()),
+		tickUpdateMetadataCmd(&m.diffSched, m.snapshotActiveInstances(), m.list.GetSelectedInstance()),
 		storeTickCmd(),
 	)
 }
@@ -293,6 +296,14 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				continue
 			}
 			applyPoll(r)
+			if !r.diffed {
+				// Counts only: an agent that is no longer selected drops the diff text it
+				// kept while it was, so 100 agents do not each hold a diff in memory.
+				if old := r.instance.GetDiffStats(); old != nil && old.Content != "" && r.instance != msg.selected {
+					r.instance.SetDiffStats(&git.DiffStats{Added: old.Added, Removed: old.Removed})
+				}
+				continue
+			}
 			if r.diffStats != nil && r.diffStats.Error != nil {
 				if !strings.Contains(r.diffStats.Error.Error(), "base commit SHA not set") {
 					log.WarningLog.Printf("could not update diff stats: %v", r.diffStats.Error)
@@ -302,7 +313,7 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				r.instance.SetDiffStats(r.diffStats)
 			}
 		}
-		return m, tickUpdateMetadataCmd(m.snapshotActiveInstances(), m.list.GetSelectedInstance())
+		return m, tickUpdateMetadataCmd(&m.diffSched, m.snapshotActiveInstances(), m.list.GetSelectedInstance())
 	case tea.MouseMsg:
 		// Handle mouse wheel events for scrolling the diff/preview pane
 		if msg.Action == tea.MouseActionPress {
@@ -1046,6 +1057,9 @@ type instanceMetaResult struct {
 	hasPrompt bool
 	waiting   bool
 	diffStats *git.DiffStats
+	// diffed is set when diffStats was computed this tick. Otherwise the instance keeps
+	// the counts it has.
+	diffed bool
 }
 
 // applyPoll sets an instance's observed status from one poll of its pane. A prompt that
@@ -1066,7 +1080,8 @@ func applyPoll(r instanceMetaResult) {
 
 // metadataUpdateDoneMsg is sent when the background metadata update completes.
 type metadataUpdateDoneMsg struct {
-	results []instanceMetaResult
+	results  []instanceMetaResult
+	selected *session.Instance
 }
 
 // instanceStartDoneMsg is sent when the background instance start completes.
@@ -1097,16 +1112,17 @@ func (m *home) snapshotActiveInstances() []*session.Instance {
 	return out
 }
 
-// tickUpdateMetadataCmd returns a self-chaining Cmd that sleeps 500ms, then performs
-// expensive metadata I/O (tmux capture, git diff) in parallel background goroutines.
+// tickUpdateMetadataCmd returns a self-chaining Cmd that sleeps 500ms, then polls every
+// agent's screen in parallel and runs the git diffs the scheduler orders.
 // Because it only re-schedules after completing, overlapping ticks are impossible.
 // The active instances slice should be snapshotted on the main thread via
 // snapshotActiveInstances() before being passed here.
 //
-// Only the selected instance gets a full diff (with Content); the rest get a
-// lightweight numstat-only summary. This keeps per-instance memory bounded
-// since the diff pane only ever renders the selected one.
-func tickUpdateMetadataCmd(active []*session.Instance, selected *session.Instance) tea.Cmd {
+// Every agent's screen is polled every tick. The selected agent gets a full diff every
+// tick (the diff pane shows it); the others get a lightweight numstat in turns (see
+// diffScheduler), and at most diffMaxConcurrent git diffs run at once. This keeps
+// per-instance memory bounded and a tick from starting dozens of git processes together.
+func tickUpdateMetadataCmd(sched *diffScheduler, active []*session.Instance, selected *session.Instance) tea.Cmd {
 	return func() tea.Msg {
 		time.Sleep(500 * time.Millisecond)
 
@@ -1123,16 +1139,38 @@ func tickUpdateMetadataCmd(active []*session.Instance, selected *session.Instanc
 				r := &results[i]
 				r.instance = instance
 				r.updated, r.hasPrompt, r.waiting = instance.Poll()
-				if instance == selected {
-					r.diffStats = instance.ComputeDiff()
-				} else {
-					r.diffStats = instance.ComputeDiffNumstat()
-				}
 			}(idx, inst)
 		}
 		wg.Wait()
 
-		return metadataUpdateDoneMsg{results: results}
+		updated := make(map[*session.Instance]bool, len(results))
+		for _, r := range results {
+			updated[r.instance] = r.updated
+		}
+		actions := sched.plan(time.Now(), active, selected, updated)
+
+		sem := make(chan struct{}, diffMaxConcurrent)
+		for idx := range results {
+			act := actions[results[idx].instance]
+			if act == diffSkip {
+				continue
+			}
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(r *instanceMetaResult, act diffAction) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if act == diffFull {
+					r.diffStats = r.instance.ComputeDiff()
+				} else {
+					r.diffStats = r.instance.ComputeDiffNumstat()
+				}
+				r.diffed = true
+			}(&results[idx], act)
+		}
+		wg.Wait()
+
+		return metadataUpdateDoneMsg{results: results, selected: selected}
 	}
 }
 

@@ -1,6 +1,11 @@
 package git
 
 import (
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -26,14 +31,7 @@ func (d *DiffStats) IsEmpty() bool {
 func (g *GitWorktree) Diff() *DiffStats {
 	stats := &DiffStats{}
 
-	// -N stages untracked files (intent to add), including them in the diff
-	_, err := g.runGitCommand(g.worktreePath, "add", "-N", ".")
-	if err != nil {
-		stats.Error = err
-		return stats
-	}
-
-	content, err := g.runGitCommand(g.worktreePath, "--no-pager", "diff", g.GetBaseCommitSHA())
+	content, err := g.readOnlyDiff("--no-pager", "diff", g.GetBaseCommitSHA())
 	if err != nil {
 		stats.Error = err
 		return stats
@@ -57,14 +55,7 @@ func (g *GitWorktree) Diff() *DiffStats {
 func (g *GitWorktree) DiffNumstat() *DiffStats {
 	stats := &DiffStats{}
 
-	// -N stages untracked files (intent to add), including them in the diff
-	_, err := g.runGitCommand(g.worktreePath, "add", "-N", ".")
-	if err != nil {
-		stats.Error = err
-		return stats
-	}
-
-	out, err := g.runGitCommand(g.worktreePath, "--no-pager", "diff", "--numstat", g.GetBaseCommitSHA())
+	out, err := g.readOnlyDiff("--no-pager", "diff", "--numstat", g.GetBaseCommitSHA())
 	if err != nil {
 		stats.Error = err
 		return stats
@@ -95,4 +86,97 @@ func parseNumstat(out string) (added int, removed int) {
 		removed += r
 	}
 	return added, removed
+}
+
+// readOnlyDiff runs `git add -N .` followed by `git <diffArgs...>` against a throwaway copy
+// of the worktree's index, so untracked files still show up in the diff (intent to add)
+// while the worktree's own index and index.lock are never written or created. The agent
+// in the worktree commits and merges at the same time; a dashboard that takes index.lock
+// makes those fail with "another git process is running".
+//
+// GIT_OPTIONAL_LOCKS=0 is set as well, so git's opportunistic index refresh cannot take a
+// lock either.
+func (g *GitWorktree) readOnlyDiff(diffArgs ...string) (string, error) {
+	tmp, err := g.copyIndex()
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		os.Remove(tmp)
+		os.Remove(tmp + ".lock")
+	}()
+	env := append(os.Environ(), "GIT_INDEX_FILE="+tmp, "GIT_OPTIONAL_LOCKS=0")
+	if _, err := runGitEnv(env, g.worktreePath, "add", "-N", "."); err != nil {
+		return "", err
+	}
+	return runGitEnv(env, g.worktreePath, diffArgs...)
+}
+
+func runGitEnv(env []string, path string, args ...string) (string, error) {
+	cmd := exec.Command("git", append([]string{"-C", path}, args...)...)
+	cmd.Env = env
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("git command failed: %s (%w)", output, err)
+	}
+	return string(output), nil
+}
+
+// indexPath finds the worktree's index file without starting git. In a linked worktree
+// .git is a file reading "gitdir: <path>", and the index sits in that directory.
+func (g *GitWorktree) indexPath() (string, error) {
+	dotGit := filepath.Join(g.worktreePath, ".git")
+	fi, err := os.Stat(dotGit)
+	if err != nil {
+		return "", err
+	}
+	if fi.IsDir() {
+		return filepath.Join(dotGit, "index"), nil
+	}
+	b, err := os.ReadFile(dotGit)
+	if err != nil {
+		return "", err
+	}
+	dir, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir:")
+	if !ok {
+		return "", fmt.Errorf("unexpected .git file in %s", g.worktreePath)
+	}
+	dir = strings.TrimSpace(dir)
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(g.worktreePath, dir)
+	}
+	return filepath.Join(dir, "index"), nil
+}
+
+// copyIndex copies the worktree's index to a new temporary file and returns its path.
+// Git replaces the index by renaming a finished file over it, so a read never sees half
+// of a write. A worktree with no index yet gets an empty one.
+func (g *GitWorktree) copyIndex() (string, error) {
+	src, err := g.indexPath()
+	if err != nil {
+		return "", err
+	}
+	out, err := os.CreateTemp("", "claudesquad-index-*")
+	if err != nil {
+		return "", err
+	}
+	name := out.Name()
+	in, err := os.Open(src)
+	if err == nil {
+		_, err = io.Copy(out, in)
+		in.Close()
+	} else if os.IsNotExist(err) {
+		// No index yet: leave the name free so git starts an empty one there.
+		out.Close()
+		os.Remove(name)
+		return name, nil
+	}
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(name)
+		return "", err
+	}
+	return name, nil
 }
