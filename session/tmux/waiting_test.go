@@ -1,6 +1,8 @@
 package tmux
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -51,4 +53,58 @@ func TestAutoYesPromptIsNotWidened(t *testing.T) {
 	}
 	require.True(t, (&TmuxSession{program: "gemini"}).hasAutoYesPrompt("Yes, allow once"))
 	require.True(t, (&TmuxSession{program: "aider --x"}).hasAutoYesPrompt("(Y)es/(N)o/(D)on't ask again"))
+}
+
+// Screens drawn by Claude Code 2.1.358, copied from the babysitter's test screens
+// (Fleet_Runner/tools/babysitter/screens).
+func TestHasWaitingPromptOnRealClaudeScreens(t *testing.T) {
+	for name, want := range map[string]bool{
+		"tool-q3":     true,  // one question
+		"q-multi":     true,  // several questions, on one with checkboxes
+		"q-second":    true,  // several questions, on the second
+		"tool-write":  true,  // a permission prompt
+		"setup":       false, // the auto-mode settings page: a question's footer, no question
+		"model":       false, // the model picker
+		"permissions": false, // the permissions page, which has an "Ask" tab
+		"tool-bash":   false, // finished, at its input line
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, err := os.ReadFile(filepath.Join("testdata", "claude-2.1.358", name+".txt"))
+			require.NoError(t, err)
+			require.Equal(t, want, HasWaitingPrompt(string(b)))
+		})
+	}
+}
+
+func TestHasWaitingPromptQuestionBox(t *testing.T) {
+	rule := strings.Repeat("─", 60)
+	footer := "  ↑/↓ to navigate · enter to select · esc to cancel"
+	box := func(rows ...string) string { return strings.Join(rows, "\n") }
+	question := box(rule, "  Ask · Layout", "", "  Which layout?", "  ❯ 1. Stacked", "    2. Side by side", "", footer)
+	inputLine := box("", rule, "❯ ", rule, "  ⏵⏵ auto mode on (shift+tab to cycle)")
+
+	tests := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{"a question", question, true},
+		{"taller than the tail that is searched for other prompts", box(rule, "  Ask · Layout", strings.Repeat("    an option\n", 30), footer), true},
+		{"the footer wrapped in a narrow pane", box(rule, "  Ask  Tests  Branch  Submit", "  Which?", "  ↑/↓ to navigate · ←/→ to switch · space to", "  toggle · esc to cancel"), true},
+		{"non-breaking spaces", strings.ReplaceAll(question, " ", "\u00a0"), true},
+		{"the same footer under another title", box(rule, "  Teach auto mode about your environment?", "  ❯ Continue", footer), false},
+		{"a title that only begins with the letters", box(rule, "  Asking for trouble", footer), false},
+		{"an older question above a settings page", box(question, rule, "  Teach auto mode about your environment?", footer), false},
+		{"no rule above it", box("  Ask · Layout", footer), false},
+		{"a question quoted above the input line", question + "\n" + inputLine, false},
+		{"only the footer", footer, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, HasWaitingPrompt(tt.content))
+		})
+	}
+
+	// It marks the agent and nothing more: auto-yes would pick an answer.
+	require.False(t, (&TmuxSession{program: "claude"}).hasAutoYesPrompt(question))
 }

@@ -1,0 +1,45 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;248mv2.1.358
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;248mOpus 5.6 · API Usage Billing
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;248m/home/x/work
+
+
+[48;5;236m❯ [38;5;231mtool-q2[39m                                                                                                               
+
+[38;5;248m[49m⏺[39m Declined to answer Claude's questions:
+[38;5;248m  ⎿  · Which tests should run? (Layout / Store)
+[39m     [38;5;248m· Which branch? (feat / batch-3)
+
+[48;5;236m❯[39m [38;5;231m/model[39m 
+[38;5;248m[49m  ⎿  [39mKept model as [38;5;153mOpus 5.6 (default)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[39m              
+                                                                           
+                              
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  [1mPermissions[0m  Recently blocked  [1m[38;5;16m[48;5;153m Allow [0m  Ask   Deny   Auto mode   Workspace                    
+                                                                                          
+  Claude Code won't ask to use these tools. Rules off in auto mode are hidden.                                        
+                                                                                                                      
+  [38;5;248m⌕ type to search[39m                                                                                                    
+
+  [38;5;248m❯[39m Add a new rule…                      
+
+  [38;5;248m↓ to navigate · ←/→ to switch · / to search · esc to close[39m                  

@@ -33,6 +33,17 @@ var waitingPrompts = []string{
 	"(Y)es/(N)o/(D)on't ask again",
 }
 
+// questionFooter is the footer Claude Code draws under a question since 2.1.358. Its
+// settings pages have the same one, so it counts only under a question's title row.
+var questionFooter = regexp.MustCompile(`↑/↓ to navigate · (←/→ to switch · )?(enter to select|space to toggle)\b`)
+
+// questionTitle is the first row of a question: "Ask · Layout", or "Ask  Tests  Branch
+// Submit" when there are several.
+var questionTitle = regexp.MustCompile(`^Ask\b`)
+
+// paneRule is a line across the pane, such as the one above a question or a settings page.
+var paneRule = regexp.MustCompile(`^[─━▀▄▔]{3}`)
+
 var ansiEscape = regexp.MustCompile(`\x1b\[[0-9:;<=>?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
 
 // HasWaitingPrompt reports whether a pane snapshot shows an agent waiting for a person
@@ -44,6 +55,9 @@ func HasWaitingPrompt(content string) bool {
 	for end > 0 && strings.TrimSpace(lines[end-1]) == "" {
 		end--
 	}
+	if showsQuestion(lines[:end]) {
+		return true
+	}
 	start := end - waitingTailLines
 	if start < 0 {
 		start = 0
@@ -52,6 +66,31 @@ func HasWaitingPrompt(content string) bool {
 	for _, p := range waitingPrompts {
 		if strings.Contains(tail, p) {
 			return true
+		}
+	}
+	return false
+}
+
+// showsQuestion reports whether the last thing on the screen is one of Claude Code's
+// questions: its footer in the last two rows (a narrow pane wraps it), and its title
+// directly under the nearest rule above.
+func showsQuestion(lines []string) bool {
+	var rows []string
+	for _, l := range lines {
+		if l = strings.ReplaceAll(l, "\u00a0", " "); strings.TrimSpace(l) != "" {
+			rows = append(rows, l)
+		}
+	}
+	if len(rows) < 2 {
+		return false
+	}
+	footer := strings.Join(strings.Fields(strings.Join(rows[len(rows)-2:], " ")), " ")
+	if !questionFooter.MatchString(footer) {
+		return false
+	}
+	for i := len(rows) - 2; i >= 0; i-- {
+		if paneRule.MatchString(rows[i]) {
+			return questionTitle.MatchString(strings.TrimSpace(rows[i+1]))
 		}
 	}
 	return false
